@@ -325,8 +325,8 @@ function renderAll(d) {
   document.getElementById('k-eq').textContent = fmtMoney(p.total_equity);
   document.getElementById('k-ret').textContent = `${(p.total_return_pct || 0) >= 0 ? '+' : ''}${Number(p.total_return_pct || 0).toFixed(2)}% | 仓位 ${Number(p.exposure_pct || 0).toFixed(1)}%`;
   document.getElementById('k-cash').textContent = fmtMoney(p.cash);
-  document.getElementById('k-mv').textContent = `市值 ${fmtMoney(p.stock_value)} | 单股上限 ${fmtMoney(sp.max_per_stock_cash || 400000)}`;
-  document.getElementById('k-regime').textContent = reg.active_date ? (reg.is_bull_ma20 ? '多头 ≥MA20' : '防御 <MA20') : '-';
+  document.getElementById('k-mv').textContent = `市值 ${fmtMoney(p.stock_value)} | 单股上限 ${fmtMoney(sp.max_per_stock_cash || 100000)}`;
+  document.getElementById('k-regime').textContent = reg.active_date ? (reg.is_bull_ma60 !== undefined ? (reg.is_bull_ma60 ? `多头 ≥MA60 (${reg.csi800_vs_ma60_pct>=0?'+':''}${reg.csi800_vs_ma60_pct}%)` : `熊防 <MA60 (${reg.csi800_vs_ma60_pct}%)`) : (reg.is_bull_ma20 ? '多头 ≥MA20' : '防御 <MA20')) : '-';
   document.getElementById('k-amt').textContent = reg.active_date ? `两市成交 ${Number(reg.mkt_turnover_yi || 0).toLocaleString()}亿 | 500-300: ${reg.csi500_minus_csi300_5d_pct >= 0 ? '+' : ''}${reg.csi500_minus_csi300_5d_pct}%` : '等待扫描';
   document.getElementById('k-lat').textContent = meta.total_infer_ms ? `${meta.total_infer_ms} ms` : '- ms';
   document.getElementById('k-scan-meta').textContent = meta.n_scanned ? `扫描 ${meta.n_scanned} 只 (${p.last_scan_time || ''})` : '未扫描';
@@ -429,7 +429,7 @@ function renderAll(d) {
   document.getElementById('p-model').value = sp.model_mode || 'ensemble';
   document.getElementById('p-dev').value = sp.infer_device || 'NPU';
   document.getElementById('p-ckpt').value = sp.ckpt_mode || 'prod_latest';
-  document.getElementById('p-maxpos').value = sp.max_positions ?? 5;
+  document.getElementById('p-maxpos').value = sp.max_positions ?? 10;
   document.getElementById('p-entrypct').value = sp.entry_top_pct ?? 0.08;
   document.getElementById('p-exitpct').value = sp.exit_rank_pct ?? 0.25;
   document.getElementById('p-sl').value = sp.stop_loss_pct ?? 0.08;

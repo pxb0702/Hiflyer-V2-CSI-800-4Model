@@ -49,7 +49,7 @@ HW_BENCH_FILE = os.path.join(DATA_DIR, "hardware_benchmark.json")
 CKPT_DIR = os.path.join(DATA_DIR, "checkpoints")
 
 INITIAL_CAPITAL = 1_000_000.0
-MAX_PER_STOCK_CASH = 400_000.0
+MAX_PER_STOCK_CASH = 100_000.0
 
 
 def _is_a_share_trading_window(now: Optional[datetime] = None) -> bool:
@@ -88,17 +88,19 @@ class PaperTradingManagerHFV2:
             "model_mode": "ensemble",        # "ensemble", "gru_attn", "tcn", "patch_transformer", "alphanet"
             "ckpt_mode": "prod_latest",      # "prod_latest", "fold3_2025_2026"
             "infer_device": "NPU",           # "NPU", "GPU", "CPU", "auto"
-            "regime_ma20_enabled": True,
+            "regime_ma60_enabled": True,     # Macro CSI800 MA60 bear defense (replaces whipsaw-prone MA20)
+            "regime_ma20_enabled": False,    # Disabled by default (MA20 whipsaws in A-shares)
+            "bear_force_trim": True,         # Actively trim weakest unlocked positions to bear_max_positions when <MA60
             "hourly_risk_guard": True,       # Check hard SL/TP/trailing every hour during trading hours
-            "bear_max_positions": 2,
-            "max_positions": 5,              # Equal-slot split: ~¥200k × 5 (capped at ¥400k)
+            "bear_max_positions": 2,         # <= 2 × ¥100k = 20% exposure when CSI800 < MA60
+            "max_positions": 10,             # Equal-slot split: <= ¥100k × 10 = ¥1,000,000
             "max_per_stock_cash": MAX_PER_STOCK_CASH,
             "entry_top_pct": 0.08,           # Top 8% of CSI 800 (~64 stocks)
-            "exit_rank_pct": 0.25,
+            "exit_rank_pct": 0.35,           # Wider hysteresis (A1): cuts noisy churn & matches horizon=5
             "min_entry_alpha": 0.05,
             "min_entry_prob": 0.48,
-            "min_holding_days": 3,
-            "max_holding_days": 12,
+            "min_holding_days": 5,           # Aligned with 5-day forward target horizon (A1)
+            "max_holding_days": 15,          # Calmer capital recycling (A1)
             "stop_loss_pct": 0.08,
             "take_profit_pct": 0.18,
             "trailing_activate_pct": 0.08,
@@ -273,12 +275,16 @@ class PaperTradingManagerHFV2:
     ) -> Dict[str, Any]:
         closes_list = []
         for code, df in panel.items():
-            sub = df[pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d") <= active_date].tail(30)
+            sub = df[pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d") <= active_date].tail(70)
             if len(sub) >= 20:
                 s = sub.set_index(pd.to_datetime(sub["date"]).dt.strftime("%Y-%m-%d"))["close"].pct_change().fillna(0.0)
                 closes_list.append(s)
         above_ma20 = True
         dist_pct = 0.0
+        above_ma60 = True
+        dist60_pct = 0.0
+        csi800_close = 0.0
+        csi800_ma60 = 0.0
         if closes_list:
             ew = pd.concat(closes_list, axis=1).mean(axis=1).fillna(0.0)
             idx_curve = (1.0 + ew).cumprod()
@@ -286,6 +292,24 @@ class PaperTradingManagerHFV2:
             if len(idx_curve) >= 20 and ma20.iloc[-1] > 0:
                 above_ma20 = bool(idx_curve.iloc[-1] >= ma20.iloc[-1])
                 dist_pct = round(float((idx_curve.iloc[-1] / ma20.iloc[-1] - 1.0) * 100.0), 2)
+            # Fallback MA60 from equal-weight universe if 000906 index unavailable
+            ma60_ew = idx_curve.rolling(60, min_periods=20).mean()
+            if len(idx_curve) >= 30 and ma60_ew.iloc[-1] > 0:
+                above_ma60 = bool(idx_curve.iloc[-1] >= ma60_ew.iloc[-1])
+                dist60_pct = round(float((idx_curve.iloc[-1] / ma60_ew.iloc[-1] - 1.0) * 100.0), 2)
+
+        # Primary MA60 macro regime from CSI 800 index (000906)
+        i8 = index_panel.get("000906")
+        if i8 is not None and not i8.empty:
+            i8_sub = i8[pd.to_datetime(i8["date"]).dt.strftime("%Y-%m-%d") <= active_date].sort_values("date")
+            if len(i8_sub) >= 25:
+                c_s = i8_sub["close"].astype(float)
+                m60 = c_s.rolling(60, min_periods=20).mean()
+                if m60.iloc[-1] > 0:
+                    csi800_close = round(float(c_s.iloc[-1]), 2)
+                    csi800_ma60 = round(float(m60.iloc[-1]), 2)
+                    above_ma60 = bool(c_s.iloc[-1] >= m60.iloc[-1])
+                    dist60_pct = round(float((c_s.iloc[-1] / m60.iloc[-1] - 1.0) * 100.0), 2)
 
         mkt_amt_yi = 0.0
         size_spread_pct = 0.0
@@ -312,6 +336,10 @@ class PaperTradingManagerHFV2:
             "active_date": active_date,
             "is_bull_ma20": above_ma20,
             "ew_vs_ma20_pct": dist_pct,
+            "is_bull_ma60": above_ma60,
+            "csi800_vs_ma60_pct": dist60_pct,
+            "csi800_close": csi800_close,
+            "csi800_ma60": csi800_ma60,
             "mkt_turnover_yi": mkt_amt_yi,
             "csi500_minus_csi300_5d_pct": size_spread_pct,
             "top_sectors": [{"name": k, "ret_5d_pct": r, "count": c} for k, r, c in sec_avg[:5]],
@@ -528,11 +556,48 @@ class PaperTradingManagerHFV2:
                         executed.append(trade)
                         del p["positions"][code]
 
-                # 2. Entries
+                # 2. Compute target regime position cap (MA60 primary, optional MA20) & force-trim in <MA60 bear
                 if allow_new_entries:
                     max_pos = int(sp["max_positions"])
-                    if sp.get("regime_ma20_enabled", True) and not regime.get("is_bull_ma20", True):
+                    in_bear_defense = False
+                    if sp.get("regime_ma60_enabled", True) and not regime.get("is_bull_ma60", True):
                         max_pos = min(max_pos, int(sp.get("bear_max_positions", 2)))
+                        in_bear_defense = True
+                    elif sp.get("regime_ma20_enabled", False) and not regime.get("is_bull_ma20", True):
+                        max_pos = min(max_pos, int(sp.get("bear_max_positions", 2)))
+                        in_bear_defense = True
+
+                    # True bear defense: actively trim weakest-alpha unlocked positions down to max_pos
+                    if in_bear_defense and sp.get("bear_force_trim", True) and len(p["positions"]) > max_pos:
+                        trim_cands = []
+                        for code, pos in p["positions"].items():
+                            rinfo = rank_map.get(code)
+                            if rinfo is not None and pos.get("available_shares", 0) > 0 and not rinfo.get("is_limit_down"):
+                                trim_cands.append((float(rinfo["pred_alpha"]), code))
+                        trim_cands.sort()  # weakest predicted alpha first
+                        for _, code in trim_cands[: max(0, len(p["positions"]) - max_pos)]:
+                            pos = p["positions"][code]
+                            rinfo = rank_map[code]
+                            cur_px = rinfo["close"]
+                            entry_px = float(pos["entry_price"])
+                            exec_px = cur_px * (1.0 - cfg.slippage_pct)
+                            sh = int(pos["available_shares"])
+                            gross = sh * exec_px
+                            fees = self._calc_sell_fees(gross, cfg)
+                            net_pnl = (exec_px - entry_px) * sh - float(pos.get("buy_fees", 0.0)) - fees
+                            p["cash"] = round(float(p["cash"]) + gross - fees, 2)
+                            p["realized_pnl"] = round(float(p["realized_pnl"]) + net_pnl, 2)
+                            p["total_fees"] = round(float(p["total_fees"]) + fees, 2)
+                            trade = {
+                                "action": "SELL", "date": active_date, "code": code, "name": pos.get("name", code),
+                                "shares": sh, "price": round(exec_px, 3), "fees": round(fees, 2),
+                                "net_pnl": round(net_pnl, 2),
+                                "reason": f"MA60破位防御减仓至{max_pos}仓 (α={rinfo['pred_alpha']:+.3f})",
+                            }
+                            p["trades"].insert(0, trade)
+                            executed.append(trade)
+                            del p["positions"][code]
+
                     slots = max(0, max_pos - len(p["positions"]))
                     cap_per_stock = float(sp.get("max_per_stock_cash", MAX_PER_STOCK_CASH))
 
@@ -547,7 +612,7 @@ class PaperTradingManagerHFV2:
                         if rinfo["pred_alpha"] < float(sp["min_entry_alpha"]) or rinfo["pred_prob"] < float(sp["min_entry_prob"]):
                             continue
                         exec_px = rinfo["close"] * (1.0 + cfg.slippage_pct)
-                        # Equal-slot sizing across remaining empty slots, capped at max_per_stock_cash (¥400k)
+                        # Equal-slot sizing across remaining empty slots, strictly capped at max_per_stock_cash (¥100k)
                         slot_budget = (float(p["cash"]) / max(1, slots)) * 0.99
                         budget = min(cap_per_stock, slot_budget, float(p["cash"]) * 0.98)
                         buy_sh = (int(budget / exec_px) // cfg.lot_size) * cfg.lot_size
