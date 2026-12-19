@@ -1,0 +1,23 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.log
+.env
+.venv/
+.DS_Store
+Thumbs.db
+~$*
+
+# Raw downloaded Parquet market cache (~165 MB, auto-synced via sync_data.py)
+data/cache/
+
+# Hardware-specific compiled OpenVINO NPU/GPU blob cache (~94 MB, auto-generated on first run)
+data/openvino/blob_cache/
+
+# Runtime paper trading state, credentials, progress & logs
+data/paper_config.json
+data/paper_portfolio.json
+data/notification_logs.json
+data/daily_closing_report_latest.md
+data/live_progress.json
+data/live_progress.json.tmp

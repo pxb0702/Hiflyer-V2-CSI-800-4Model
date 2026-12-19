@@ -1,0 +1,16 @@
+{
+  "ir_name": "fold3_2025_2026_alphanet_b64",
+  "xml_path": "D:\\Pan Xuebao 2025 04 01\\Antigravity\\Health\\highflyer_v2\\data\\openvino\\fold3_2025_2026_alphanet_b64.xml",
+  "bin_path": "D:\\Pan Xuebao 2025 04 01\\Antigravity\\Health\\highflyer_v2\\data\\openvino\\fold3_2025_2026_alphanet_b64.bin",
+  "source_checkpoint": "D:\\Pan Xuebao 2025 04 01\\Antigravity\\Health\\highflyer_v2\\data\\checkpoints\\fold3_2025_2026_alphanet.pt",
+  "model_type": "alphanet",
+  "batch_size": 64,
+  "seq_len": 30,
+  "num_features": 42,
+  "hidden_dim": 128,
+  "fp16_compress": true,
+  "unrolled_gru": false,
+  "xml_kb": 155.1,
+  "bin_kb": 968.0,
+  "total_mb": 1.097
+}

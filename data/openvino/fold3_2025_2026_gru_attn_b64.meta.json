@@ -1,0 +1,16 @@
+{
+  "ir_name": "fold3_2025_2026_gru_attn_b64",
+  "xml_path": "D:\\Pan Xuebao 2025 04 01\\Antigravity\\Health\\highflyer_v2\\data\\openvino\\fold3_2025_2026_gru_attn_b64.xml",
+  "bin_path": "D:\\Pan Xuebao 2025 04 01\\Antigravity\\Health\\highflyer_v2\\data\\openvino\\fold3_2025_2026_gru_attn_b64.bin",
+  "source_checkpoint": "D:\\Pan Xuebao 2025 04 01\\Antigravity\\Health\\highflyer_v2\\data\\checkpoints\\fold3_2025_2026_gru_attn.pt",
+  "model_type": "gru_attn",
+  "batch_size": 64,
+  "seq_len": 30,
+  "num_features": 42,
+  "hidden_dim": 128,
+  "fp16_compress": true,
+  "unrolled_gru": true,
+  "xml_kb": 1420.9,
+  "bin_kb": 592.5,
+  "total_mb": 1.966
+}

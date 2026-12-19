@@ -1,0 +1,19 @@
+{
+  "n_stocks_panel": 1568,
+  "n_stocks_used": 1541,
+  "n_delisted_samples": 287120,
+  "n_delisted_stocks": 243,
+  "n_pit_csi800_samples": 1671430,
+  "n_pit_snapshots": 18,
+  "n_total_samples": 1918454,
+  "n_trading_days": 2121,
+  "date_min": "2018-03-19",
+  "date_max": "2026-12-11",
+  "num_features": 42,
+  "n_intra60_stocks": 90,
+  "n_intra30_stocks": 0,
+  "intra60_bar_days": 44006,
+  "intra30_bar_days": 0,
+  "total_feature_bars": 2945240,
+  "tensor_memory_mb": 471.88
+}

@@ -1,0 +1,16 @@
+{
+  "ir_name": "fold3_2025_2026_patch_transformer_b64",
+  "xml_path": "D:\\Pan Xuebao 2025 04 01\\Antigravity\\Health\\highflyer_v2\\data\\openvino\\fold3_2025_2026_patch_transformer_b64.xml",
+  "bin_path": "D:\\Pan Xuebao 2025 04 01\\Antigravity\\Health\\highflyer_v2\\data\\openvino\\fold3_2025_2026_patch_transformer_b64.bin",
+  "source_checkpoint": "D:\\Pan Xuebao 2025 04 01\\Antigravity\\Health\\highflyer_v2\\data\\checkpoints\\fold3_2025_2026_patch_transformer.pt",
+  "model_type": "patch_transformer",
+  "batch_size": 64,
+  "seq_len": 30,
+  "num_features": 42,
+  "hidden_dim": 128,
+  "fp16_compress": true,
+  "unrolled_gru": false,
+  "xml_kb": 133.5,
+  "bin_kb": 936.0,
+  "total_mb": 1.044
+}

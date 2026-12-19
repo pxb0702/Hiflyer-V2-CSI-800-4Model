@@ -1,0 +1,312 @@
+{
+  "updated_at": "2026-12-19 19:12:32",
+  "hardware": {
+    "python_version": "3.13.2",
+    "platform": "Windows-11-10.0.26300-SP0",
+    "torch_version": "2.16.0+xpu",
+    "xpu_available": true,
+    "xpu_device_name": "Intel(R) Arc(TM) 140T GPU (16GB)",
+    "xpu_memory_gb": 16.44,
+    "openvino_version": "2026.5.1-23908-ab249a03430-releases/2026/5.1",
+    "openvino_devices": [
+      "CPU",
+      "GPU",
+      "NPU"
+    ],
+    "openvino_device_names": {
+      "CPU": "Intel(R) Core(TM) Ultra 9 285H",
+      "GPU": "Intel(R) Arc(TM) 140T GPU (16GB) (iGPU)",
+      "NPU": "Intel(R) AI Boost"
+    },
+    "npu_available": true,
+    "npu_device_name": "Intel(R) AI Boost"
+  },
+  "exported": {
+    "gru_attn": {
+      "ir_name": "prod_latest_gru_attn_b64",
+      "xml_path": "D:\\Pan Xuebao 2025 04 01\\Antigravity\\Health\\highflyer_v2\\data\\openvino\\prod_latest_gru_attn_b64.xml",
+      "bin_path": "D:\\Pan Xuebao 2025 04 01\\Antigravity\\Health\\highflyer_v2\\data\\openvino\\prod_latest_gru_attn_b64.bin",
+      "source_checkpoint": "D:\\Pan Xuebao 2025 04 01\\Antigravity\\Health\\highflyer_v2\\data\\checkpoints\\prod_latest_gru_attn.pt",
+      "model_type": "gru_attn",
+      "batch_size": 64,
+      "seq_len": 30,
+      "num_features": 42,
+      "hidden_dim": 128,
+      "fp16_compress": true,
+      "unrolled_gru": true,
+      "xml_kb": 1421.4,
+      "bin_kb": 592.5,
+      "total_mb": 1.967
+    },
+    "tcn": {
+      "ir_name": "prod_latest_tcn_b64",
+      "xml_path": "D:\\Pan Xuebao 2025 04 01\\Antigravity\\Health\\highflyer_v2\\data\\openvino\\prod_latest_tcn_b64.xml",
+      "bin_path": "D:\\Pan Xuebao 2025 04 01\\Antigravity\\Health\\highflyer_v2\\data\\openvino\\prod_latest_tcn_b64.bin",
+      "source_checkpoint": "D:\\Pan Xuebao 2025 04 01\\Antigravity\\Health\\highflyer_v2\\data\\checkpoints\\prod_latest_tcn.pt",
+      "model_type": "tcn",
+      "batch_size": 64,
+      "seq_len": 30,
+      "num_features": 42,
+      "hidden_dim": 128,
+      "fp16_compress": true,
+      "unrolled_gru": false,
+      "xml_kb": 74.4,
+      "bin_kb": 851.0,
+      "total_mb": 0.904
+    },
+    "patch_transformer": {
+      "ir_name": "prod_latest_patch_transformer_b64",
+      "xml_path": "D:\\Pan Xuebao 2025 04 01\\Antigravity\\Health\\highflyer_v2\\data\\openvino\\prod_latest_patch_transformer_b64.xml",
+      "bin_path": "D:\\Pan Xuebao 2025 04 01\\Antigravity\\Health\\highflyer_v2\\data\\openvino\\prod_latest_patch_transformer_b64.bin",
+      "source_checkpoint": "D:\\Pan Xuebao 2025 04 01\\Antigravity\\Health\\highflyer_v2\\data\\checkpoints\\prod_latest_patch_transformer.pt",
+      "model_type": "patch_transformer",
+      "batch_size": 64,
+      "seq_len": 30,
+      "num_features": 42,
+      "hidden_dim": 128,
+      "fp16_compress": true,
+      "unrolled_gru": false,
+      "xml_kb": 133.5,
+      "bin_kb": 936.0,
+      "total_mb": 1.044
+    },
+    "alphanet": {
+      "ir_name": "prod_latest_alphanet_b64",
+      "xml_path": "D:\\Pan Xuebao 2025 04 01\\Antigravity\\Health\\highflyer_v2\\data\\openvino\\prod_latest_alphanet_b64.xml",
+      "bin_path": "D:\\Pan Xuebao 2025 04 01\\Antigravity\\Health\\highflyer_v2\\data\\openvino\\prod_latest_alphanet_b64.bin",
+      "source_checkpoint": "D:\\Pan Xuebao 2025 04 01\\Antigravity\\Health\\highflyer_v2\\data\\checkpoints\\prod_latest_alphanet.pt",
+      "model_type": "alphanet",
+      "batch_size": 64,
+      "seq_len": 30,
+      "num_features": 42,
+      "hidden_dim": 128,
+      "fp16_compress": true,
+      "unrolled_gru": false,
+      "xml_kb": 156.1,
+      "bin_kb": 968.0,
+      "total_mb": 1.098
+    }
+  },
+  "benchmarks": {
+    "gru_attn": {
+      "model_type": "gru_attn",
+      "xml_path": "D:\\Pan Xuebao 2025 04 01\\Antigravity\\Health\\highflyer_v2\\data\\openvino\\prod_latest_gru_attn_b64.xml",
+      "n_stocks_scan": 800,
+      "n_full_market_proj": 5200,
+      "backends": {
+        "pytorch_cpu": {
+          "device": "CPU",
+          "scan_800_ms": 37.51,
+          "proj_5200_ms": 243.79,
+          "max_abs_diff": 0.0,
+          "rank_corr": 1.0,
+          "status": "ok"
+        },
+        "pytorch_xpu": {
+          "device": "XPU (Arc 140T)",
+          "scan_800_ms": 12.84,
+          "proj_5200_ms": 83.45,
+          "max_abs_diff": 1e-06,
+          "rank_corr": 1.0,
+          "speedup_vs_cpu": 2.92,
+          "status": "ok"
+        },
+        "openvino_cpu": {
+          "device": "OpenVINO CPU",
+          "compile_ms": 718.8,
+          "scan_800_ms": 37.7,
+          "proj_5200_ms": 245.05,
+          "max_abs_diff": 0.000395,
+          "rank_corr": 0.999999,
+          "speedup_vs_cpu": 0.99,
+          "status": "ok"
+        },
+        "openvino_gpu": {
+          "device": "OpenVINO GPU",
+          "compile_ms": 1204.4,
+          "scan_800_ms": 29.67,
+          "proj_5200_ms": 192.86,
+          "max_abs_diff": 0.001464,
+          "rank_corr": 0.999997,
+          "speedup_vs_cpu": 1.26,
+          "status": "ok"
+        },
+        "openvino_npu": {
+          "device": "OpenVINO NPU",
+          "compile_ms": 2375.0,
+          "scan_800_ms": 56.06,
+          "proj_5200_ms": 364.42,
+          "max_abs_diff": 0.001663,
+          "rank_corr": 0.999996,
+          "speedup_vs_cpu": 0.67,
+          "status": "ok"
+        }
+      }
+    },
+    "tcn": {
+      "model_type": "tcn",
+      "xml_path": "D:\\Pan Xuebao 2025 04 01\\Antigravity\\Health\\highflyer_v2\\data\\openvino\\prod_latest_tcn_b64.xml",
+      "n_stocks_scan": 800,
+      "n_full_market_proj": 5200,
+      "backends": {
+        "pytorch_cpu": {
+          "device": "CPU",
+          "scan_800_ms": 49.58,
+          "proj_5200_ms": 322.27,
+          "max_abs_diff": 0.0,
+          "rank_corr": 1.0,
+          "status": "ok"
+        },
+        "pytorch_xpu": {
+          "device": "XPU (Arc 140T)",
+          "scan_800_ms": 27.13,
+          "proj_5200_ms": 176.32,
+          "max_abs_diff": 1e-06,
+          "rank_corr": 1.0,
+          "speedup_vs_cpu": 1.83,
+          "status": "ok"
+        },
+        "openvino_cpu": {
+          "device": "OpenVINO CPU",
+          "compile_ms": 86.4,
+          "scan_800_ms": 30.24,
+          "proj_5200_ms": 196.57,
+          "max_abs_diff": 0.000926,
+          "rank_corr": 0.999999,
+          "speedup_vs_cpu": 1.64,
+          "status": "ok"
+        },
+        "openvino_gpu": {
+          "device": "OpenVINO GPU",
+          "compile_ms": 340.9,
+          "scan_800_ms": 10.71,
+          "proj_5200_ms": 69.58,
+          "max_abs_diff": 0.001752,
+          "rank_corr": 0.999997,
+          "speedup_vs_cpu": 4.63,
+          "status": "ok"
+        },
+        "openvino_npu": {
+          "device": "OpenVINO NPU",
+          "compile_ms": 421.9,
+          "scan_800_ms": 60.99,
+          "proj_5200_ms": 396.43,
+          "max_abs_diff": 0.00262,
+          "rank_corr": 0.999995,
+          "speedup_vs_cpu": 0.81,
+          "status": "ok"
+        }
+      }
+    },
+    "patch_transformer": {
+      "model_type": "patch_transformer",
+      "xml_path": "D:\\Pan Xuebao 2025 04 01\\Antigravity\\Health\\highflyer_v2\\data\\openvino\\prod_latest_patch_transformer_b64.xml",
+      "n_stocks_scan": 800,
+      "n_full_market_proj": 5200,
+      "backends": {
+        "pytorch_cpu": {
+          "device": "CPU",
+          "scan_800_ms": 15.99,
+          "proj_5200_ms": 103.92,
+          "max_abs_diff": 0.0,
+          "rank_corr": 1.0,
+          "status": "ok"
+        },
+        "pytorch_xpu": {
+          "device": "XPU (Arc 140T)",
+          "scan_800_ms": 8.37,
+          "proj_5200_ms": 54.4,
+          "max_abs_diff": 0.0,
+          "rank_corr": 1.0,
+          "speedup_vs_cpu": 1.91,
+          "status": "ok"
+        },
+        "openvino_cpu": {
+          "device": "OpenVINO CPU",
+          "compile_ms": 123.7,
+          "scan_800_ms": 18.55,
+          "proj_5200_ms": 120.59,
+          "max_abs_diff": 0.000142,
+          "rank_corr": 0.999999,
+          "speedup_vs_cpu": 0.86,
+          "status": "ok"
+        },
+        "openvino_gpu": {
+          "device": "OpenVINO GPU",
+          "compile_ms": 413.7,
+          "scan_800_ms": 9.45,
+          "proj_5200_ms": 61.4,
+          "max_abs_diff": 0.000279,
+          "rank_corr": 0.999997,
+          "speedup_vs_cpu": 1.69,
+          "status": "ok"
+        },
+        "openvino_npu": {
+          "device": "OpenVINO NPU",
+          "compile_ms": 8354.4,
+          "scan_800_ms": 103.0,
+          "proj_5200_ms": 669.49,
+          "max_abs_diff": 0.000553,
+          "rank_corr": 0.999992,
+          "speedup_vs_cpu": 0.16,
+          "status": "ok"
+        }
+      }
+    },
+    "alphanet": {
+      "model_type": "alphanet",
+      "xml_path": "D:\\Pan Xuebao 2025 04 01\\Antigravity\\Health\\highflyer_v2\\data\\openvino\\prod_latest_alphanet_b64.xml",
+      "n_stocks_scan": 800,
+      "n_full_market_proj": 5200,
+      "backends": {
+        "pytorch_cpu": {
+          "device": "CPU",
+          "scan_800_ms": 6.17,
+          "proj_5200_ms": 40.09,
+          "max_abs_diff": 0.0,
+          "rank_corr": 1.0,
+          "status": "ok"
+        },
+        "pytorch_xpu": {
+          "device": "XPU (Arc 140T)",
+          "scan_800_ms": 3.62,
+          "proj_5200_ms": 23.51,
+          "max_abs_diff": 0.0,
+          "rank_corr": 1.0,
+          "speedup_vs_cpu": 1.71,
+          "status": "ok"
+        },
+        "openvino_cpu": {
+          "device": "OpenVINO CPU",
+          "compile_ms": 136.4,
+          "scan_800_ms": 10.6,
+          "proj_5200_ms": 68.88,
+          "max_abs_diff": 6.3e-05,
+          "rank_corr": 0.999999,
+          "speedup_vs_cpu": 0.58,
+          "status": "ok"
+        },
+        "openvino_gpu": {
+          "device": "OpenVINO GPU",
+          "compile_ms": 463.4,
+          "scan_800_ms": 8.28,
+          "proj_5200_ms": 53.8,
+          "max_abs_diff": 0.000157,
+          "rank_corr": 0.999998,
+          "speedup_vs_cpu": 0.75,
+          "status": "ok"
+        },
+        "openvino_npu": {
+          "device": "OpenVINO NPU",
+          "compile_ms": 1138.1,
+          "scan_800_ms": 50.45,
+          "proj_5200_ms": 327.94,
+          "max_abs_diff": 0.000516,
+          "rank_corr": 0.999994,
+          "speedup_vs_cpu": 0.12,
+          "status": "ok"
+        }
+      }
+    }
+  }
+}

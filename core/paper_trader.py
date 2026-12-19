@@ -1,0 +1,726 @@
+"""
+Live Shared-Capital Portfolio Paper Trading Engine for High-Flyer Pure-Data V2 (highflyer_v2, Port 5005).
+- Full A-share pool: CSI 800 + 9 watchlist stocks (~802+ stocks).
+- Shared initial capital: RMB 1,000,000 | Single-stock cap: RMB 400,000.
+- Inference acceleration: Uses exported OpenVINO IR on Intel AI Boost NPU (`NPU`) by default,
+  gracefully falling back to OpenVINO GPU / CPU or PyTorch XPU / CPU if IR isn't exported yet.
+- Supports switching between `ensemble` (RankIC-weighted 4-arch blend) and individual architectures
+  (`gru_attn`, `tcn`, `patch_transformer`, `alphanet`).
+"""
+
+import ctypes
+from datetime import datetime, timedelta
+import json
+import os
+import threading
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+import pandas as pd
+import torch
+
+from config import HighFlyerV2Config, MODEL_ARCHS, PROJECT_TITLE, SERVER_PORT
+from core.data_feed import (
+    DATA_DIR,
+    DATASET_STATS_FILE,
+    UNIVERSE_META_FILE,
+    load_active_scan_panel,
+)
+from core.device import get_hardware_info, resolve_torch_device
+from core.ensemble import blend_predictions_cross_sectional
+from core.features import (
+    FEATURE_NAMES_V2,
+    NUM_FEATURES,
+    compute_market_regime_table,
+    compute_panel_sector_relative_returns,
+    compute_stock_features_v2,
+)
+from core.live_feed import fetch_batch_live_quotes, get_daily_limit_pct, merge_live_quote_into_df
+from core.models import build_model
+from core.notifier import send_wechat_message
+from core.openvino_engine import OpenVINOScorer, OV_DIR, list_exported_ir_models
+from core.watchlist import load_watchlist
+
+PORTFOLIO_FILE = os.path.join(DATA_DIR, "paper_portfolio.json")
+LATEST_REPORT_MD = os.path.join(DATA_DIR, "daily_closing_report_latest.md")
+COMPARISON_FILE = os.path.join(DATA_DIR, "model_comparison.json")
+HW_BENCH_FILE = os.path.join(DATA_DIR, "hardware_benchmark.json")
+CKPT_DIR = os.path.join(DATA_DIR, "checkpoints")
+
+INITIAL_CAPITAL = 1_000_000.0
+MAX_PER_STOCK_CASH = 400_000.0
+
+
+def _is_a_share_trading_window(now: Optional[datetime] = None) -> bool:
+    now = now or datetime.now()
+    if now.weekday() >= 5:
+        return False
+    hm = now.hour * 60 + now.minute
+    return (9 * 60 + 30 <= hm <= 11 * 60 + 32) or (13 * 60 <= hm <= 15 * 60 + 2)
+
+
+def _is_rebalance_window(now: Optional[datetime] = None) -> bool:
+    now = now or datetime.now()
+    if now.weekday() >= 5:
+        return False
+    hm = now.hour * 60 + now.minute
+    return 14 * 60 + 48 <= hm <= 15 * 60 + 2
+
+
+def _is_after_market_close(now: Optional[datetime] = None) -> bool:
+    now = now or datetime.now()
+    if now.weekday() >= 5:
+        return False
+    return (now.hour * 60 + now.minute) >= (15 * 60 + 5)
+
+
+class PaperTradingManagerHFV2:
+    def __init__(self):
+        self._lock = threading.RLock()
+        self._stop_event = threading.Event()
+        self._scheduler_thread: Optional[threading.Thread] = None
+        self._ov_cache: Dict[str, OpenVINOScorer] = {}
+        self._pt_cache: Dict[str, Tuple[torch.nn.Module, torch.device]] = {}
+
+    def default_strategy_params(self) -> Dict[str, Any]:
+        return {
+            "model_mode": "ensemble",        # "ensemble", "gru_attn", "tcn", "patch_transformer", "alphanet"
+            "ckpt_mode": "prod_latest",      # "prod_latest", "fold3_2025_2026"
+            "infer_device": "NPU",           # "NPU", "GPU", "CPU", "auto"
+            "regime_ma20_enabled": True,
+            "hourly_risk_guard": True,       # Check hard SL/TP/trailing every hour during trading hours
+            "bear_max_positions": 2,
+            "max_positions": 5,              # Equal-slot split: ~¥200k × 5 (capped at ¥400k)
+            "max_per_stock_cash": MAX_PER_STOCK_CASH,
+            "entry_top_pct": 0.08,           # Top 8% of CSI 800 (~64 stocks)
+            "exit_rank_pct": 0.25,
+            "min_entry_alpha": 0.05,
+            "min_entry_prob": 0.48,
+            "min_holding_days": 3,
+            "max_holding_days": 12,
+            "stop_loss_pct": 0.08,
+            "take_profit_pct": 0.18,
+            "trailing_activate_pct": 0.08,
+            "trailing_drawdown_pct": 0.05,
+        }
+
+    def create_initial_portfolio(self) -> Dict[str, Any]:
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        return {
+            "version": "hf_v2_csi800_npu",
+            "created_at": now_str,
+            "initial_capital": INITIAL_CAPITAL,
+            "cash": INITIAL_CAPITAL,
+            "realized_pnl": 0.0,
+            "total_fees": 0.0,
+            "positions": {},
+            "latest_rankings": [],
+            "latest_regime": {},
+            "latest_scan_meta": {},
+            "trades": [],
+            "equity_history": [{"date": datetime.now().strftime("%Y-%m-%d"), "total_equity": INITIAL_CAPITAL, "cash": INITIAL_CAPITAL}],
+            "last_scan_time": "",
+            "last_hourly_check": "",
+            "last_hourly_epoch": 0.0,
+            "last_rebalance_date": "",
+            "last_report_date": "",
+            "strategy_params": self.default_strategy_params(),
+        }
+
+    def load_portfolio(self) -> Dict[str, Any]:
+        with self._lock:
+            if os.path.exists(PORTFOLIO_FILE):
+                try:
+                    with open(PORTFOLIO_FILE, "r", encoding="utf-8") as f:
+                        p = json.load(f)
+                    if isinstance(p, dict) and "cash" in p:
+                        sp = self.default_strategy_params()
+                        sp.update(p.get("strategy_params") or {})
+                        p["strategy_params"] = sp
+                        return p
+                except Exception:
+                    pass
+            p = self.create_initial_portfolio()
+            self.save_portfolio(p)
+            return p
+
+    def save_portfolio(self, portfolio: Dict[str, Any]) -> None:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(PORTFOLIO_FILE, "w", encoding="utf-8") as f:
+            json.dump(portfolio, f, ensure_ascii=False, indent=2)
+
+    def reset_portfolio(self) -> Dict[str, Any]:
+        with self._lock:
+            p = self.create_initial_portfolio()
+            self.save_portfolio(p)
+            return self._build_summary(p)
+
+    def update_strategy_params(self, updates: Dict[str, Any]) -> Dict[str, Any]:
+        with self._lock:
+            p = self.load_portfolio()
+            sp = p["strategy_params"]
+            for k in self.default_strategy_params():
+                if k in updates:
+                    sp[k] = updates[k]
+            p["strategy_params"] = sp
+            self.save_portfolio(p)
+            return self._build_summary(p)
+
+    def _resolve_model_weights(self) -> Dict[str, float]:
+        if os.path.exists(COMPARISON_FILE):
+            try:
+                with open(COMPARISON_FILE, "r", encoding="utf-8") as f:
+                    comp = json.load(f)
+                w = comp.get("ensemble_weights") or {}
+                if w:
+                    return {k: float(v) for k, v in w.items() if float(v) > 0}
+            except Exception:
+                pass
+        return {m: 0.25 for m in MODEL_ARCHS}
+
+    def _resolve_checkpoint(self, model_type: str, ckpt_mode: str) -> Optional[str]:
+        if not os.path.exists(CKPT_DIR):
+            return None
+        cands = [
+            f"{ckpt_mode}_{model_type}.pt",
+            f"prod_latest_{model_type}.pt",
+            f"fold3_2025_2026_{model_type}.pt",
+            f"fold2_2023_2024_{model_type}.pt",
+            f"fold1_2021_2022_{model_type}.pt",
+        ]
+        for fname in cands:
+            p = os.path.join(CKPT_DIR, fname)
+            if os.path.exists(p):
+                return p
+        return None
+
+    def _resolve_ir_xml(self, model_type: str, ckpt_mode: str) -> Optional[str]:
+        if not os.path.exists(OV_DIR):
+            return None
+        meta_list = list_exported_ir_models(OV_DIR)
+        for prefix in (ckpt_mode, "prod_latest", "fold3_2025_2026", "fold2_2023_2024", "fold1_2021_2022"):
+            for item in meta_list:
+                if item.get("model_type") == model_type and str(item.get("ir_name", "")).startswith(prefix):
+                    xml_p = item.get("xml_path", "")
+                    if xml_p and os.path.exists(xml_p):
+                        return xml_p
+        for item in meta_list:
+            if item.get("model_type") == model_type and os.path.exists(item.get("xml_path", "")):
+                return item["xml_path"]
+        return None
+
+    def _infer_single_model(
+        self,
+        model_type: str,
+        ckpt_mode: str,
+        x_np: np.ndarray,
+        preferred_device: str = "NPU",
+    ) -> Tuple[np.ndarray, np.ndarray, str, float]:
+        """Run one model using OpenVINO IR (preferred NPU) or PyTorch fallback. Returns (alpha, prob, backend, latency_ms)."""
+        t0 = time.perf_counter()
+        xml_p = self._resolve_ir_xml(model_type, ckpt_mode)
+        if xml_p:
+            cache_key = f"{xml_p}|{preferred_device}"
+            try:
+                scorer = self._ov_cache.get(cache_key)
+                if scorer is None:
+                    scorer = OpenVINOScorer(xml_p, preferred_device=preferred_device)
+                    self._ov_cache[cache_key] = scorer
+                pa, pp = scorer.predict(x_np)
+                return pa, pp, f"OpenVINO {scorer.device}", round((time.perf_counter() - t0) * 1000.0, 2)
+            except Exception as e:
+                print(f"[PaperHFV2] OpenVINO fallback for {model_type}: {e}", flush=True)
+
+        ckpt_p = self._resolve_checkpoint(model_type, ckpt_mode)
+        if not ckpt_p:
+            raise FileNotFoundError(f"No checkpoint or OpenVINO IR found for model={model_type}")
+        pt_key = ckpt_p
+        if pt_key not in self._pt_cache:
+            dev = resolve_torch_device("auto")
+            ckpt = torch.load(ckpt_p, map_location="cpu", weights_only=False)
+            cfg = ckpt.get("config", {})
+            n_feat = int(ckpt.get("num_features") or NUM_FEATURES)
+            m = build_model(
+                model_type=model_type,
+                num_features=n_feat,
+                hidden_dim=int(cfg.get("hidden_dim", 128)),
+                num_layers=int(cfg.get("num_layers", 2)),
+                seq_len=int(cfg.get("seq_len", 30)),
+                dropout=float(cfg.get("dropout", 0.25)),
+                patch_len=int(cfg.get("patch_len", 5)),
+                patch_stride=int(cfg.get("patch_stride", 3)),
+                nhead=int(cfg.get("nhead", 4)),
+            ).to(dev)
+            m.load_state_dict(ckpt["model_state"])
+            m.eval()
+            self._pt_cache[pt_key] = (m, dev)
+        model, dev = self._pt_cache[pt_key]
+        with torch.no_grad():
+            bx = torch.from_numpy(x_np).to(dev)
+            pa, pl = model(bx)
+            pa_np = pa.cpu().numpy()
+            pp_np = torch.sigmoid(pl).cpu().numpy()
+        return pa_np, pp_np, f"PyTorch {dev.type.upper()}", round((time.perf_counter() - t0) * 1000.0, 2)
+
+    def _compute_regime(
+        self,
+        panel: Dict[str, pd.DataFrame],
+        index_panel: Dict[str, pd.DataFrame],
+        market_regime_df: pd.DataFrame,
+        industry_map: Dict[str, str],
+        active_date: str,
+    ) -> Dict[str, Any]:
+        closes_list = []
+        for code, df in panel.items():
+            sub = df[pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d") <= active_date].tail(30)
+            if len(sub) >= 20:
+                s = sub.set_index(pd.to_datetime(sub["date"]).dt.strftime("%Y-%m-%d"))["close"].pct_change().fillna(0.0)
+                closes_list.append(s)
+        above_ma20 = True
+        dist_pct = 0.0
+        if closes_list:
+            ew = pd.concat(closes_list, axis=1).mean(axis=1).fillna(0.0)
+            idx_curve = (1.0 + ew).cumprod()
+            ma20 = idx_curve.rolling(20, min_periods=10).mean()
+            if len(idx_curve) >= 20 and ma20.iloc[-1] > 0:
+                above_ma20 = bool(idx_curve.iloc[-1] >= ma20.iloc[-1])
+                dist_pct = round(float((idx_curve.iloc[-1] / ma20.iloc[-1] - 1.0) * 100.0), 2)
+
+        mkt_amt_yi = 0.0
+        size_spread_pct = 0.0
+        if not market_regime_df.empty:
+            last_row = market_regime_df.iloc[-1]
+            mkt_amt_yi = round(float(last_row.get("_raw_mkt_amt_yi", 0.0)), 1)
+            size_spread_pct = round(float(last_row.get("_raw_mkt_size_spread_5d", 0.0)) * 100.0, 2)
+
+        # Top/bottom sectors by 5d return
+        sec_rets: Dict[str, List[float]] = {}
+        for code, df in panel.items():
+            ind = industry_map.get(code, "")
+            if not ind or len(df) < 6:
+                continue
+            r5 = (float(df["close"].iloc[-1]) / float(df["close"].iloc[-6]) - 1.0) * 100.0
+            sec_rets.setdefault(ind, []).append(r5)
+        sec_avg = sorted(
+            ((k, round(float(np.mean(v)), 2), len(v)) for k, v in sec_rets.items() if len(v) >= 3),
+            key=lambda x: x[1],
+            reverse=True,
+        )
+
+        return {
+            "active_date": active_date,
+            "is_bull_ma20": above_ma20,
+            "ew_vs_ma20_pct": dist_pct,
+            "mkt_turnover_yi": mkt_amt_yi,
+            "csi500_minus_csi300_5d_pct": size_spread_pct,
+            "top_sectors": [{"name": k, "ret_5d_pct": r, "count": c} for k, r, c in sec_avg[:5]],
+            "bottom_sectors": [{"name": k, "ret_5d_pct": r, "count": c} for k, r, c in sec_avg[-3:]],
+        }
+
+    def _score_universe(
+        self,
+        model_mode: str,
+        ckpt_mode: str,
+        infer_device: str,
+        use_live_quotes: bool = True,
+    ) -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Any]], str, Dict[str, Any], Dict[str, Any]]:
+        cfg = HighFlyerV2Config()
+        watchlist = load_watchlist()
+        watch_codes = [w["code"] for w in watchlist]
+        watch_set = set(watch_codes)
+
+        panel, names, industry_map, index_panel, intraday_map = load_active_scan_panel(watch_codes, lookback_start="2025-01-01")
+        for w in watchlist:
+            names.setdefault(w["code"], w["name"])
+
+        live_quotes: Dict[str, Dict] = {}
+        if use_live_quotes and panel:
+            live_quotes = fetch_batch_live_quotes(list(panel.keys()))
+            for code in list(panel.keys()):
+                if code in live_quotes:
+                    panel[code] = merge_live_quote_into_df(panel[code], code, live_quotes[code])
+
+        market_regime_df = compute_market_regime_table(index_panel, z_norm_window=cfg.z_norm_window, clip_z=cfg.clip_z)
+        sector_rel_map = compute_panel_sector_relative_returns(panel, industry_map, market_regime_df)
+
+        latest_dates = []
+        seq_list = []
+        meta_rows = []
+        idx_has60 = FEATURE_NAMES_V2.index("has_intra60")
+        idx_has30 = FEATURE_NAMES_V2.index("has_intra30")
+
+        for code, df in sorted(panel.items()):
+            if len(df) < cfg.seq_len + 20:
+                continue
+            feats, _ = compute_stock_features_v2(
+                df=df,
+                market_regime_df=market_regime_df,
+                sector_rel_df=sector_rel_map.get(code),
+                intraday_df=intraday_map.get(code),
+                z_norm_window=cfg.z_norm_window,
+                clip_z=cfg.clip_z,
+                use_intraday=cfg.use_intraday_features,
+            )
+            seq_list.append(feats[-cfg.seq_len :])
+            last = df.iloc[-1]
+            dt_str = str(last["date"])[:10]
+            latest_dates.append(dt_str)
+            meta_rows.append({
+                "code": code,
+                "name": names.get(code, code),
+                "industry": industry_map.get(code, "未分类"),
+                "is_watchlist": code in watch_set,
+                "date": dt_str,
+                "close": round(float(last["close"]), 3),
+                "pct_change": round(float(last.get("pct_change", 0.0)), 2),
+                "turn": round(float(last.get("turn", 0.0)), 2),
+                "is_limit_up": bool(last.get("is_limit_up", False)),
+                "is_limit_down": bool(last.get("is_limit_down", False)),
+                "has_intra60": bool(feats[-1, idx_has60] > 0.5),
+                "has_intra30": bool(feats[-1, idx_has30] > 0.5),
+            })
+
+        if not seq_list:
+            raise RuntimeError("No CSI 800 stocks available for scanning. Run `sync_data.py` first.")
+
+        x_np = np.stack(seq_list, axis=0).astype(np.float32)
+        active_date = pd.Series(latest_dates).mode().iloc[0]
+
+        weights_cfg = self._resolve_model_weights()
+        target_models = MODEL_ARCHS if model_mode == "ensemble" else [model_mode]
+
+        preds_alpha: Dict[str, np.ndarray] = {}
+        preds_prob: Dict[str, np.ndarray] = {}
+        backend_log: Dict[str, Any] = {}
+        total_infer_ms = 0.0
+
+        for m in target_models:
+            try:
+                pa, pp, backend_str, lat_ms = self._infer_single_model(m, ckpt_mode, x_np, preferred_device=infer_device)
+                preds_alpha[m] = pa
+                preds_prob[m] = pp
+                backend_log[m] = {"backend": backend_str, "latency_ms": lat_ms}
+                total_infer_ms += lat_ms
+            except FileNotFoundError:
+                continue
+
+        if not preds_alpha:
+            raise RuntimeError("No trained checkpoints or OpenVINO IR models found. Run `train_and_compare.py` first.")
+
+        if len(preds_alpha) > 1 and model_mode == "ensemble":
+            dates_arr = np.array([active_date] * len(meta_rows))
+            blended_a, blended_p = blend_predictions_cross_sectional(dates_arr, preds_alpha, preds_prob, weights_cfg)
+        else:
+            only = next(iter(preds_alpha.keys()))
+            blended_a, blended_p = preds_alpha[only], preds_prob[only]
+
+        rankings = []
+        for i, row in enumerate(meta_rows):
+            sub_scores = {m: round(float(preds_alpha[m][i]), 4) for m in preds_alpha}
+            rankings.append({
+                **row,
+                "pred_alpha": round(float(blended_a[i]), 4),
+                "pred_prob": round(float(blended_p[i]), 4),
+                "model_scores": sub_scores,
+            })
+
+        rankings.sort(key=lambda r: r["pred_alpha"], reverse=True)
+        n_total = len(rankings)
+        for rank_i, r in enumerate(rankings, 1):
+            r["rank"] = rank_i
+            r["top_pct"] = round(rank_i / n_total * 100.0, 2)
+
+        regime = self._compute_regime(panel, index_panel, market_regime_df, industry_map, active_date)
+        scan_meta = {
+            "active_date": active_date,
+            "n_scanned": n_total,
+            "model_mode": model_mode,
+            "ckpt_mode": ckpt_mode,
+            "models_used": list(preds_alpha.keys()),
+            "ensemble_weights": weights_cfg if model_mode == "ensemble" else {next(iter(preds_alpha)): 1.0},
+            "backends": backend_log,
+            "total_infer_ms": round(total_infer_ms, 2),
+        }
+        return rankings, live_quotes, active_date, regime, scan_meta
+
+    @staticmethod
+    def _calc_buy_fees(gross: float, cfg: HighFlyerV2Config) -> float:
+        return max(gross * cfg.commission_rate, cfg.min_commission) + gross * cfg.transfer_fee_rate
+
+    @staticmethod
+    def _calc_sell_fees(gross: float, cfg: HighFlyerV2Config) -> float:
+        return max(gross * cfg.commission_rate, cfg.min_commission) + gross * (cfg.transfer_fee_rate + cfg.stamp_duty_rate)
+
+    def run_scan(self, allow_trade: bool = False, allow_new_entries: bool = False, use_live_quotes: bool = True) -> Dict[str, Any]:
+        with self._lock:
+            p = self.load_portfolio()
+            sp = p["strategy_params"]
+            cfg = HighFlyerV2Config()
+
+            rankings, _, active_date, regime, scan_meta = self._score_universe(
+                model_mode=str(sp.get("model_mode") or "ensemble"),
+                ckpt_mode=str(sp.get("ckpt_mode") or "prod_latest"),
+                infer_device=str(sp.get("infer_device") or "NPU"),
+                use_live_quotes=use_live_quotes,
+            )
+            rank_map = {r["code"]: r for r in rankings}
+
+            # T+1 settlement & mark-to-market
+            for code, pos in p["positions"].items():
+                if pos.get("buy_date", "") < active_date:
+                    pos["available_shares"] = pos["shares"]
+                if code in rank_map:
+                    cur_px = rank_map[code]["close"]
+                    pos["last_price"] = cur_px
+                    pos["highest_price"] = max(float(pos.get("highest_price", cur_px)), cur_px)
+                    pos["last_rank"] = rank_map[code]["rank"]
+                    pos["last_top_pct"] = rank_map[code]["top_pct"]
+                    pos["last_alpha"] = rank_map[code]["pred_alpha"]
+                    pos["last_prob"] = rank_map[code]["pred_prob"]
+
+            executed = []
+            if allow_trade:
+                # 1. Exits
+                for code in list(p["positions"].keys()):
+                    pos = p["positions"][code]
+                    rinfo = rank_map.get(code)
+                    if rinfo is None or pos.get("available_shares", 0) <= 0 or rinfo.get("is_limit_down"):
+                        continue
+                    cur_px = rinfo["close"]
+                    entry_px = float(pos["entry_price"])
+                    hi_px = float(pos.get("highest_price", cur_px))
+                    gain = (cur_px - entry_px) / entry_px if entry_px > 0 else 0.0
+                    peak_gain = (hi_px - entry_px) / entry_px if entry_px > 0 else 0.0
+                    pullback = (hi_px - cur_px) / hi_px if hi_px > 0 else 0.0
+                    scale = 1.25 if code.startswith(("300", "301", "688", "689")) else 1.0
+                    sl = min(0.12, float(sp["stop_loss_pct"]) * scale)
+                    tp = float(sp["take_profit_pct"]) * scale
+                    hold_days = max(1, (pd.to_datetime(active_date) - pd.to_datetime(pos["buy_date"])).days)
+
+                    reason = ""
+                    if gain <= -sl:
+                        reason = f"硬止损 (-{sl*100:.1f}%)"
+                    elif gain >= tp:
+                        reason = f"波段止盈 (+{tp*100:.1f}%)"
+                    elif peak_gain >= float(sp["trailing_activate_pct"]) * scale and pullback >= float(sp["trailing_drawdown_pct"]):
+                        reason = "追踪回撤保盈"
+                    elif allow_new_entries and hold_days >= int(sp["min_holding_days"]) and (rinfo["top_pct"] / 100.0) > float(sp["exit_rank_pct"]):
+                        reason = f"排名跌出Top{float(sp['exit_rank_pct'])*100:.0f}%"
+                    elif allow_new_entries and int(sp["max_holding_days"]) > 0 and hold_days >= int(sp["max_holding_days"]):
+                        reason = f"到期轮换 ({hold_days}d)"
+
+                    if reason:
+                        exec_px = cur_px * (1.0 - cfg.slippage_pct)
+                        sh = int(pos["available_shares"])
+                        gross = sh * exec_px
+                        fees = self._calc_sell_fees(gross, cfg)
+                        net_pnl = (exec_px - entry_px) * sh - float(pos.get("buy_fees", 0.0)) - fees
+                        p["cash"] = round(float(p["cash"]) + gross - fees, 2)
+                        p["realized_pnl"] = round(float(p["realized_pnl"]) + net_pnl, 2)
+                        p["total_fees"] = round(float(p["total_fees"]) + fees, 2)
+                        trade = {
+                            "action": "SELL", "date": active_date, "code": code, "name": pos.get("name", code),
+                            "shares": sh, "price": round(exec_px, 3), "fees": round(fees, 2),
+                            "net_pnl": round(net_pnl, 2), "reason": reason,
+                        }
+                        p["trades"].insert(0, trade)
+                        executed.append(trade)
+                        del p["positions"][code]
+
+                # 2. Entries
+                if allow_new_entries:
+                    max_pos = int(sp["max_positions"])
+                    if sp.get("regime_ma20_enabled", True) and not regime.get("is_bull_ma20", True):
+                        max_pos = min(max_pos, int(sp.get("bear_max_positions", 2)))
+                    slots = max(0, max_pos - len(p["positions"]))
+                    cap_per_stock = float(sp.get("max_per_stock_cash", MAX_PER_STOCK_CASH))
+
+                    for rinfo in rankings:
+                        if slots <= 0:
+                            break
+                        code = rinfo["code"]
+                        if code in p["positions"] or rinfo.get("is_limit_up"):
+                            continue
+                        if (rinfo["top_pct"] / 100.0) > float(sp["entry_top_pct"]):
+                            break
+                        if rinfo["pred_alpha"] < float(sp["min_entry_alpha"]) or rinfo["pred_prob"] < float(sp["min_entry_prob"]):
+                            continue
+                        exec_px = rinfo["close"] * (1.0 + cfg.slippage_pct)
+                        # Equal-slot sizing across remaining empty slots, capped at max_per_stock_cash (¥400k)
+                        slot_budget = (float(p["cash"]) / max(1, slots)) * 0.99
+                        budget = min(cap_per_stock, slot_budget, float(p["cash"]) * 0.98)
+                        buy_sh = (int(budget / exec_px) // cfg.lot_size) * cfg.lot_size
+                        if buy_sh < cfg.lot_size:
+                            continue
+                        gross = buy_sh * exec_px
+                        fees = self._calc_buy_fees(gross, cfg)
+                        if gross + fees > float(p["cash"]):
+                            continue
+                        p["cash"] = round(float(p["cash"]) - gross - fees, 2)
+                        p["total_fees"] = round(float(p["total_fees"]) + fees, 2)
+                        p["positions"][code] = {
+                            "code": code, "name": rinfo["name"], "industry": rinfo["industry"],
+                            "buy_date": active_date, "entry_price": round(exec_px, 3),
+                            "last_price": rinfo["close"], "highest_price": rinfo["close"],
+                            "shares": buy_sh, "available_shares": 0, "buy_fees": round(fees, 2),
+                            "last_rank": rinfo["rank"], "last_top_pct": rinfo["top_pct"],
+                            "last_alpha": rinfo["pred_alpha"], "last_prob": rinfo["pred_prob"],
+                        }
+                        trade = {
+                            "action": "BUY", "date": active_date, "code": code, "name": rinfo["name"],
+                            "shares": buy_sh, "price": round(exec_px, 3), "fees": round(fees, 2),
+                            "net_pnl": 0.0, "reason": f"Top {rinfo['top_pct']:.1f}% (α={rinfo['pred_alpha']:+.3f})",
+                        }
+                        p["trades"].insert(0, trade)
+                        executed.append(trade)
+                        slots -= 1
+
+                    p["last_rebalance_date"] = active_date
+
+            p["latest_rankings"] = rankings[:150]  # store Top 150 + watchlist
+            watch_extra = [r for r in rankings[150:] if r.get("is_watchlist")]
+            p["latest_rankings"].extend(watch_extra)
+            p["latest_regime"] = regime
+            p["latest_scan_meta"] = scan_meta
+            p["last_scan_time"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            if allow_trade and not allow_new_entries:
+                p["last_hourly_check"] = p["last_scan_time"]
+                p["last_hourly_epoch"] = time.time()
+
+            summary = self._build_summary(p)
+            eq_now = summary["total_equity"]
+            eh = p.get("equity_history") or []
+            if not eh or eh[-1]["date"] != active_date:
+                eh.append({"date": active_date, "total_equity": eq_now, "cash": round(float(p["cash"]), 2)})
+            else:
+                eh[-1] = {"date": active_date, "total_equity": eq_now, "cash": round(float(p["cash"]), 2)}
+            p["equity_history"] = eh[-300:]
+            self.save_portfolio(p)
+
+            if executed:
+                lines = [f"- **{t['action']}** `{t['code']}` {t['name']} {t['shares']}股 @ ¥{t['price']:.2f} ({t['reason']})" for t in executed]
+                send_wechat_message(f"调仓执行 ({len(executed)}笔)", "\n".join(lines), event_type="TRADE")
+
+            return {"executed": executed, "portfolio": summary}
+
+    def _build_summary(self, p: Dict[str, Any]) -> Dict[str, Any]:
+        pos_list = []
+        stock_val = 0.0
+        for code, pos in p.get("positions", {}).items():
+            px = float(pos.get("last_price", pos.get("entry_price", 0.0)))
+            sh = int(pos.get("shares", 0))
+            mv = px * sh
+            cost = float(pos.get("entry_price", 0.0)) * sh
+            upnl = mv - cost
+            stock_val += mv
+            pos_list.append({
+                **pos,
+                "market_value": round(mv, 2),
+                "unrealized_pnl": round(upnl, 2),
+                "unrealized_pct": round(upnl / cost * 100.0, 2) if cost > 0 else 0.0,
+            })
+        cash = float(p.get("cash", INITIAL_CAPITAL))
+        total_eq = round(cash + stock_val, 2)
+        init = float(p.get("initial_capital", INITIAL_CAPITAL))
+        return {
+            **p,
+            "positions_list": pos_list,
+            "stock_value": round(stock_val, 2),
+            "total_equity": total_eq,
+            "total_return_pct": round((total_eq - init) / init * 100.0, 2) if init > 0 else 0.0,
+            "exposure_pct": round(stock_val / total_eq * 100.0, 1) if total_eq > 0 else 0.0,
+        }
+
+    def get_status(self) -> Dict[str, Any]:
+        return self._build_summary(self.load_portfolio())
+
+    def get_dashboard_bundle(self) -> Dict[str, Any]:
+        comp = {}
+        if os.path.exists(COMPARISON_FILE):
+            try:
+                with open(COMPARISON_FILE, "r", encoding="utf-8") as f:
+                    comp = json.load(f)
+            except Exception:
+                pass
+        hw_bench = {}
+        if os.path.exists(HW_BENCH_FILE):
+            try:
+                with open(HW_BENCH_FILE, "r", encoding="utf-8") as f:
+                    hw_bench = json.load(f)
+            except Exception:
+                pass
+        ds_stats = {}
+        for pth in (DATASET_STATS_FILE, UNIVERSE_META_FILE):
+            if os.path.exists(pth):
+                try:
+                    with open(pth, "r", encoding="utf-8") as f:
+                        ds_stats[os.path.basename(pth).replace(".json", "")] = json.load(f)
+                except Exception:
+                    pass
+        return {
+            "project_title": PROJECT_TITLE,
+            "port": SERVER_PORT,
+            "portfolio": self.get_status(),
+            "hardware": get_hardware_info(),
+            "openvino_ir_models": list_exported_ir_models(OV_DIR),
+            "hardware_benchmark": hw_bench,
+            "model_comparison": comp,
+            "dataset_stats": ds_stats,
+            "feature_names": FEATURE_NAMES_V2,
+        }
+
+    def generate_daily_report(self, send_wechat: bool = True) -> Dict[str, Any]:
+        s = self.get_status()
+        dt = s.get("latest_scan_meta", {}).get("active_date") or datetime.now().strftime("%Y-%m-%d")
+        top5 = s.get("latest_rankings", [])[:5]
+        md = [
+            f"### {PROJECT_TITLE} 收盘日报 ({dt})",
+            f"- **总权益**：¥{s['total_equity']:,.2f}（{s['total_return_pct']:+.2f}%） | 仓位 **{s['exposure_pct']:.1f}%**",
+            f"- **推理加速**：{s.get('latest_scan_meta', {}).get('total_infer_ms', 0)} ms | 扫描 **{s.get('latest_scan_meta', {}).get('n_scanned', 0)}** 只",
+            "",
+            "| 排名 | 代码 | 名称 | 行业 | Alpha | 胜率 |",
+            "|---|---|---|---|---|---|",
+        ]
+        for r in top5:
+            md.append(f"| #{r['rank']} | {r['code']} | {r['name']} | {r['industry']} | {r['pred_alpha']:+.3f} | {r['pred_prob']*100:.1f}% |")
+        report_md = "\n".join(md)
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(LATEST_REPORT_MD, "w", encoding="utf-8") as f:
+            f.write(report_md)
+        wc = send_wechat_message(f"收盘日报 {dt}", report_md, event_type="REPORT") if send_wechat else {"sent": False}
+        return {"report_md": report_md, "wechat": wc}
+
+    def start_scheduler(self) -> None:
+        if self._scheduler_thread and self._scheduler_thread.is_alive():
+            return
+
+        def _loop():
+            while not self._stop_event.wait(60):
+                try:
+                    now = datetime.now()
+                    if _is_rebalance_window(now):
+                        p = self.load_portfolio()
+                        if p.get("last_rebalance_date") != now.strftime("%Y-%m-%d"):
+                            self.run_scan(allow_trade=True, allow_new_entries=True, use_live_quotes=True)
+                    elif _is_a_share_trading_window(now):
+                        p = self.load_portfolio()
+                        sp = p.get("strategy_params") or {}
+                        if sp.get("hourly_risk_guard", True) and p.get("positions"):
+                            last_ep = float(p.get("last_hourly_epoch", 0.0))
+                            if (time.time() - last_ep) >= 3600.0:
+                                self.run_scan(allow_trade=True, allow_new_entries=False, use_live_quotes=True)
+                    elif _is_after_market_close(now):
+                        p = self.load_portfolio()
+                        if p.get("last_report_date") != now.strftime("%Y-%m-%d"):
+                            self.generate_daily_report(send_wechat=True)
+                            p["last_report_date"] = now.strftime("%Y-%m-%d")
+                            self.save_portfolio(p)
+                except Exception as e:
+                    print(f"[SchedulerHFV2] {e}", flush=True)
+
+        self._scheduler_thread = threading.Thread(target=_loop, daemon=True, name="hf_v2_scheduler")
+        self._scheduler_thread.start()
+
+
+paper_manager_hfv2 = PaperTradingManagerHFV2()
