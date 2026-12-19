@@ -98,6 +98,16 @@ def api_report():
     return jsonify({**res, "notifications": load_notification_logs(limit=40)})
 
 
+@app.route("/api/sync_daily", methods=["POST"])
+def api_sync_daily():
+    body = request.get_json(silent=True) or {}
+    try:
+        res = paper_manager_hfv2.sync_daily_post_close(prefer_baostock_indices=bool(body.get("baostock_indices", False)))
+        return jsonify({"sync": res})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 400
+
+
 @app.route("/api/hardware/benchmark", methods=["POST"])
 def api_hw_benchmark():
     """Run live OpenVINO NPU / GPU / CPU & PyTorch XPU / CPU benchmark for exported IR models."""

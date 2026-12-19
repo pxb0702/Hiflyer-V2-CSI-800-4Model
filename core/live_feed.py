@@ -93,12 +93,13 @@ def fetch_batch_live_quotes(codes: List[str], chunk_size: int = 80, timeout: flo
                     continue
 
                 turnover_yuan = max(0.0, raw_amt_wan * 10_000.0)
-                vol_hands = raw_vol
+                # Normalize volume to SHARES (match BaoStock/Sina daily_parquet schema; avoids 100x drop vs history!)
+                vol_shares = raw_vol * 100.0
                 if turnover_yuan > 0 and price > 0 and raw_vol > 0:
                     err_shares = abs(raw_vol * price - turnover_yuan)
                     err_hands = abs(raw_vol * 100.0 * price - turnover_yuan)
                     if err_shares < err_hands:
-                        vol_hands = raw_vol / 100.0
+                        vol_shares = raw_vol
 
                 q_date = (
                     f"{raw_time[0:4]}-{raw_time[4:6]}-{raw_time[6:8]}"
@@ -122,13 +123,79 @@ def fetch_batch_live_quotes(codes: List[str], chunk_size: int = 80, timeout: flo
                     "low": min(low_p, price, open_p) if low_p > 0 else min(price, open_p),
                     "close": price,
                     "prev_close": prev_close,
-                    "volume": vol_hands,
+                    "volume": vol_shares,  # shares (matches BaoStock/Sina parquet)
                     "turnover": turnover_yuan,
                     "turn": turn_val,
                     "pct_change": round(pct_chg, 2),
                 }
         except Exception:
             continue
+    return quotes
+
+
+def fetch_batch_index_quotes(index_syms: List[str], timeout: float = 5.0) -> Dict[str, Dict]:
+    """
+    Fetch official/live quotes for broad market indices via Tencent Finance (e.g. ['sh000906', 'sh000300']).
+    Returns volume in SHARES (hands × 100) and turnover in RMB yuan to match BaoStock index parquet schema.
+    """
+    quotes: Dict[str, Dict] = {}
+    syms = [str(s).strip().lower() for s in index_syms if str(s).strip()]
+    if not syms:
+        return quotes
+    url = "http://qt.gtimg.cn/q=" + ",".join(syms)
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("gbk", errors="ignore")
+        for line in raw.strip().split("\n"):
+            parts = line.split("~")
+            if len(parts) < 38:
+                continue
+            code = str(parts[2]).strip().zfill(6)
+            name = str(parts[1]).strip()
+            try:
+                price = float(parts[3])
+                prev_close = float(parts[4])
+                open_p = float(parts[5])
+                vol_hands = float(parts[6])
+                raw_time = str(parts[30]).strip()
+                pct_chg = float(parts[32]) if parts[32].strip() else (
+                    ((price - prev_close) / prev_close * 100.0) if prev_close > 0 else 0.0
+                )
+                high_p = float(parts[33])
+                low_p = float(parts[34])
+                amt_wan = float(parts[37])
+            except Exception:
+                continue
+            if price <= 0 or open_p <= 0:
+                continue
+            q_date = (
+                f"{raw_time[0:4]}-{raw_time[4:6]}-{raw_time[6:8]}"
+                if len(raw_time) >= 8 and raw_time[:8].isdigit()
+                else datetime.now().strftime("%Y-%m-%d")
+            )
+            q_time = (
+                f"{raw_time[8:10]}:{raw_time[10:12]}:{raw_time[12:14]}"
+                if len(raw_time) >= 14 and raw_time[:14].isdigit()
+                else datetime.now().strftime("%H:%M:%S")
+            )
+            quotes[code] = {
+                "code": code,
+                "name": name,
+                "date": q_date,
+                "time": q_time,
+                "open": open_p,
+                "high": max(high_p, price, open_p),
+                "low": min(low_p, price, open_p) if low_p > 0 else min(price, open_p),
+                "close": price,
+                "prev_close": prev_close,
+                "volume": vol_hands * 100.0,  # shares to match BaoStock index parquet
+                "turnover": max(0.0, amt_wan * 10_000.0),
+                "turn": 0.0,
+                "pct_change": round(pct_chg, 2),
+            }
+    except Exception:
+        pass
     return quotes
 
 

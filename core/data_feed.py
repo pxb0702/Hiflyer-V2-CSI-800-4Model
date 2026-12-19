@@ -28,7 +28,7 @@ import numpy as np
 import pandas as pd
 
 from core.features import aggregate_intraday_features
-from core.live_feed import attach_limit_flags
+from core.live_feed import attach_limit_flags, fetch_batch_index_quotes, fetch_batch_live_quotes
 from core.progress import reset_progress_logs, update_progress
 
 warnings.filterwarnings("ignore")
@@ -902,3 +902,282 @@ def load_active_scan_panel(
                 pass
 
     return panel, names, industry_map, index_panel, intraday_map
+
+
+def _upsert_parquet_row(path: str, row_dict: Dict[str, Any], is_index: bool, code: str) -> Tuple[bool, str]:
+    """
+    Atomically upsert a single daily bar into an existing Parquet file while preserving exact
+    BaoStock/Sina schema (`datetime64[us]`, `volume: int64` in SHARES, `is_st: int64`, limit flags).
+    Returns (changed, last_date_str).
+    """
+    df = _load_parquet(path)
+    if df is None or df.empty:
+        return False, ""
+
+    q_dt = pd.Timestamp(row_dict["date"]).normalize().as_unit("us")
+    df["date"] = pd.to_datetime(df["date"]).dt.normalize().astype("datetime64[us]")
+    last_dt = df["date"].iloc[-1]
+    if q_dt < last_dt:
+        return False, last_dt.strftime("%Y-%m-%d")
+
+    for col in ("open", "high", "low", "close", "turnover", "pct_change", "turn"):
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce").astype("float64")
+    if "volume" in df.columns:
+        df["volume"] = pd.to_numeric(df["volume"], errors="coerce").fillna(0).round().astype("int64")
+
+    new_row = {
+        "date": q_dt,
+        "open": float(row_dict["open"]),
+        "high": float(row_dict["high"]),
+        "low": float(row_dict["low"]),
+        "close": float(row_dict["close"]),
+        "volume": int(round(float(row_dict["volume"]))),
+        "turnover": float(row_dict["turnover"]),
+        "pct_change": float(row_dict["pct_change"]),
+        "turn": float(row_dict.get("turn", 0.0)),
+    }
+    if not is_index:
+        new_row["is_st"] = int(row_dict.get("is_st", 0))
+
+    changed = False
+    if q_dt > last_dt:
+        add_df = pd.DataFrame([new_row])
+        add_df["date"] = add_df["date"].astype("datetime64[us]")
+        df = pd.concat([df, add_df], ignore_index=True)
+        changed = True
+    else:
+        idx = df.index[-1]
+        # Avoid overwriting an already-settled bar due to Tencent's ¥10k turnover rounding
+        prev_close_val = float(df.loc[idx, "close"])
+        prev_amt_val = float(df.loc[idx, "turnover"]) if "turnover" in df.columns else 0.0
+        rel_amt_diff = abs(prev_amt_val - new_row["turnover"]) / max(prev_amt_val, 1.0)
+        if abs(prev_close_val - new_row["close"]) > 0.005 or prev_amt_val <= 0 or rel_amt_diff > 0.01:
+            for k, v in new_row.items():
+                if k in df.columns:
+                    df.loc[idx, k] = v
+            changed = True
+
+    if changed:
+        df = df.drop_duplicates(subset=["date"]).sort_values("date").reset_index(drop=True)
+        if "volume" in df.columns:
+            df["volume"] = pd.to_numeric(df["volume"], errors="coerce").fillna(0).round().astype("int64")
+        if not is_index:
+            if "is_st" not in df.columns:
+                df["is_st"] = 0
+            df["is_st"] = pd.to_numeric(df["is_st"], errors="coerce").fillna(0).astype("int64")
+            df = attach_limit_flags(df, code)
+        df["date"] = pd.to_datetime(df["date"]).astype("datetime64[us]")
+        tmp_p = path + ".tmp"
+        df.to_parquet(tmp_p, index=False)
+        os.replace(tmp_p, path)
+
+    return changed, df["date"].iloc[-1].strftime("%Y-%m-%d")
+
+
+def _refresh_indices_baostock_incremental(lookback_days: int = 120) -> Tuple[int, str, str]:
+    """Incrementally update all 6 broad market indices from BaoStock while keeping 2018+ history."""
+    updated = 0
+    csi800_dt = ""
+    err = ""
+    end_dt_str = datetime.now().strftime("%Y-%m-%d")
+    start_dt_str = (datetime.now() - timedelta(days=lookback_days)).strftime("%Y-%m-%d")
+    try:
+        import baostock as bs
+        lg = bs.login()
+        if lg.error_code != "0":
+            return 0, "", f"BaoStock login failed: {lg.error_msg}"
+        try:
+            idx_fields = ["date", "open", "high", "low", "close", "volume", "amount", "pctChg"]
+            idx_fields_str = ",".join(idx_fields)
+            for code6, bs_code in INDEX_CODES.items():
+                out_p = os.path.join(INDEX_DIR, f"{code6}.parquet")
+                rs = bs.query_history_k_data_plus(
+                    bs_code, idx_fields_str, start_date=start_dt_str, end_date=end_dt_str, frequency="d", adjustflag="3"
+                )
+                new_df = _clean_bs_daily_df(_rs_to_rows(rs), idx_fields, code6, is_index=True)
+                if new_df is None or new_df.empty:
+                    continue
+                old_df = _load_parquet(out_p)
+                if old_df is not None and not old_df.empty:
+                    merged = pd.concat([old_df, new_df], ignore_index=True)
+                    merged = merged.drop_duplicates(subset=["date"], keep="last").sort_values("date").reset_index(drop=True)
+                else:
+                    merged = new_df
+                if "turn" not in merged.columns:
+                    merged["turn"] = 0.0
+                merged["turn"] = pd.to_numeric(merged["turn"], errors="coerce").fillna(0.0).astype("float64")
+                if "volume" in merged.columns:
+                    merged["volume"] = pd.to_numeric(merged["volume"], errors="coerce").fillna(0).round().astype("int64")
+                merged["date"] = pd.to_datetime(merged["date"]).astype("datetime64[us]")
+                tmp_p = out_p + ".tmp"
+                merged.to_parquet(tmp_p, index=False)
+                os.replace(tmp_p, out_p)
+                updated += 1
+                if code6 == "000906":
+                    csi800_dt = merged["date"].iloc[-1].strftime("%Y-%m-%d")
+        finally:
+            try:
+                bs.logout()
+            except Exception:
+                pass
+    except Exception as e:
+        err = str(e)
+    return updated, csi800_dt, err
+
+
+def refresh_daily_cache_post_close(
+    watchlist_codes: Optional[List[str]] = None,
+    prefer_baostock_indices: bool = False,
+    repair_gaps_and_exdiv: bool = True,
+    verbose: bool = True,
+) -> Dict[str, Any]:
+    """
+    Lightweight post-close updater for local daily Parquet cache:
+      - 6 broad market indices (including 000906 CSI 800 for MA60 regime switch)
+      - Active CSI 800 + watchlist stock daily Parquets (~809 stocks)
+    Uses fast Tencent official post-close quotes (~2-3s total, converts volume hands -> shares to match
+    BaoStock/Sina schema), optionally runs BaoStock incremental settlement for the 6 indices, and
+    only falls back to single-threaded Sina full qfq re-fetch for stocks with multi-day gaps or ex-dividend shifts.
+    """
+    t0 = time.time()
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    indices_updated = 0
+    indices_source = "none"
+    csi800_latest_date = ""
+    bs_err = ""
+
+    # 1. Indices (optional BaoStock official settlement first, Tencent fallback for fresh 15:05+ close)
+    if prefer_baostock_indices:
+        bs_n, bs_dt, bs_err = _refresh_indices_baostock_incremental(lookback_days=120)
+        if bs_n > 0:
+            indices_updated += bs_n
+            indices_source = "baostock"
+            csi800_latest_date = bs_dt
+
+    idx_quotes = fetch_batch_index_quotes(list(INDEX_CODES.values()))
+    tx_idx_updated = 0
+    for code6 in INDEX_CODES:
+        out_p = os.path.join(INDEX_DIR, f"{code6}.parquet")
+        q = idx_quotes.get(code6)
+        if q is None or not os.path.exists(out_p):
+            continue
+        # When BaoStock already updated this index to today (or newer), keep BaoStock's settled bar
+        if prefer_baostock_indices and code6 == "000906" and csi800_latest_date >= q["date"]:
+            continue
+        cur_df = _load_parquet(out_p)
+        cur_last = cur_df["date"].iloc[-1].strftime("%Y-%m-%d") if (cur_df is not None and not cur_df.empty) else ""
+        if q["date"] < cur_last:
+            continue
+        # On 15:08+ Tencent pass, skip overwriting an identical-date BaoStock settled bar unless missing
+        if prefer_baostock_indices and q["date"] == cur_last:
+            if code6 == "000906":
+                csi800_latest_date = cur_last
+            continue
+        chg, last_dt = _upsert_parquet_row(out_p, q, is_index=True, code=code6)
+        if chg:
+            tx_idx_updated += 1
+        if code6 == "000906":
+            csi800_latest_date = last_dt
+
+    if tx_idx_updated > 0:
+        indices_updated += tx_idx_updated
+        indices_source = "baostock+tencent" if indices_source == "baostock" else "tencent"
+    if not csi800_latest_date:
+        c8_df = _load_parquet(os.path.join(INDEX_DIR, "000906.parquet"))
+        if c8_df is not None and not c8_df.empty:
+            csi800_latest_date = c8_df["date"].iloc[-1].strftime("%Y-%m-%d")
+
+    # 2. Active CSI 800 + Watchlist stock daily Parquets
+    active_codes: Set[str] = set()
+    if os.path.exists(UNIVERSE_META_FILE):
+        try:
+            with open(UNIVERSE_META_FILE, "r", encoding="utf-8") as f:
+                active_codes.update(json.load(f).get("active_csi800_codes", []))
+        except Exception:
+            pass
+    if not active_codes:
+        for item in fetch_current_csi800_constituents():
+            active_codes.add(strip_code(item["code"]))
+
+    watch_set = {strip_code(c) for c in (watchlist_codes or [])}
+    target_codes = sorted(active_codes | watch_set)
+    stock_quotes = fetch_batch_live_quotes(target_codes)
+
+    stocks_updated = 0
+    stocks_latest_date = ""
+    repair_codes: List[str] = []
+    for c6 in target_codes:
+        out_p = os.path.join(WATCHLIST_DIR if c6 in watch_set else DAILY_DIR, f"{c6}.parquet")
+        if not os.path.exists(out_p) and c6 in watch_set:
+            out_p = os.path.join(DAILY_DIR, f"{c6}.parquet")
+        q = stock_quotes.get(c6)
+        if q is None or not os.path.exists(out_p) or q.get("volume", 0.0) <= 0:
+            continue
+        if q["date"] > stocks_latest_date:
+            stocks_latest_date = q["date"]
+
+        cur_df = _load_parquet(out_p)
+        if cur_df is None or cur_df.empty:
+            continue
+        cur_last_dt = cur_df["date"].iloc[-1]
+        cur_last_str = cur_last_dt.strftime("%Y-%m-%d")
+        q_dt = pd.Timestamp(q["date"])
+        cal_gap = (q_dt - cur_last_dt).days
+
+        # Detect ex-dividend shift (>0.8% gap between cached prev close and quote prev_close) or >1-trading-day gap
+        if repair_gaps_and_exdiv and q["date"] > cur_last_str:
+            prev_c_pq = float(cur_df["close"].iloc[-1])
+            prev_c_tx = float(q.get("prev_close", 0.0))
+            ex_div = (prev_c_tx > 0 and abs(prev_c_pq / prev_c_tx - 1.0) > 0.008)
+            multi_day_gap = (cal_gap > 3) or (cal_gap > 1 and cur_last_dt.weekday() < 4)
+            if ex_div or multi_day_gap:
+                repair_codes.append(c6)
+                continue
+
+        # fetch_batch_live_quotes now returns volume in SHARES (matches BaoStock/Sina parquet schema)
+        chg, _ = _upsert_parquet_row(out_p, q, is_index=False, code=c6)
+        if chg:
+            stocks_updated += 1
+
+    # Single-threaded Sina qfq repair for rare ex-dividend or multi-day-gap stocks (avoids V8 thread crash)
+    sina_repaired = 0
+    for c6 in repair_codes[:60]:
+        out_p = os.path.join(WATCHLIST_DIR if c6 in watch_set else DAILY_DIR, f"{c6}.parquet")
+        if not os.path.exists(out_p) and c6 in watch_set:
+            out_p = os.path.join(DAILY_DIR, f"{c6}.parquet")
+        s_df = _fetch_stock_daily_sina(c6, "2018-01-01", today_str)
+        if s_df is not None and not s_df.empty:
+            s_df["volume"] = pd.to_numeric(s_df["volume"], errors="coerce").fillna(0).round().astype("int64")
+            s_df["is_st"] = pd.to_numeric(s_df["is_st"], errors="coerce").fillna(0).astype("int64")
+            s_df["date"] = pd.to_datetime(s_df["date"]).astype("datetime64[us]")
+            tmp_p = out_p + ".tmp"
+            s_df.to_parquet(tmp_p, index=False)
+            os.replace(tmp_p, out_p)
+            sina_repaired += 1
+            stocks_updated += 1
+
+    elapsed = round(time.time() - t0, 2)
+    summary = {
+        "run_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "expected_date": today_str,
+        "csi800_latest_date": csi800_latest_date,
+        "stocks_latest_date": stocks_latest_date,
+        "indices_source": indices_source,
+        "indices_updated": indices_updated,
+        "stocks_targeted": len(target_codes),
+        "stocks_quotes_ok": len(stock_quotes),
+        "stocks_updated": stocks_updated,
+        "sina_repaired": sina_repaired,
+        "repair_queued": len(repair_codes),
+        "is_up_to_date": bool(csi800_latest_date >= today_str),
+        "baostock_error": bs_err,
+        "elapsed_sec": elapsed,
+    }
+    if verbose:
+        print(
+            f"[PostCloseSync] 000906={csi800_latest_date} ({indices_source}, idx+{indices_updated}) | "
+            f"stocks+{stocks_updated}/{len(stock_quotes)} (sina_repair={sina_repaired}) | {elapsed}s",
+            flush=True,
+        )
+    return summary

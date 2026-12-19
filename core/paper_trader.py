@@ -26,6 +26,7 @@ from core.data_feed import (
     DATASET_STATS_FILE,
     UNIVERSE_META_FILE,
     load_active_scan_panel,
+    refresh_daily_cache_post_close,
 )
 from core.device import get_hardware_info, resolve_torch_device
 from core.ensemble import blend_predictions_cross_sectional
@@ -756,11 +757,31 @@ class PaperTradingManagerHFV2:
         wc = send_wechat_message(f"收盘日报 {dt}", report_md, event_type="REPORT") if send_wechat else {"sent": False}
         return {"report_md": report_md, "wechat": wc}
 
+    def sync_daily_post_close(self, prefer_baostock_indices: bool = False) -> Dict[str, Any]:
+        """Refresh 6 broad market indices (incl. 000906) and active CSI 800 + watchlist daily Parquets."""
+        watch_codes = [w["code"] for w in load_watchlist()]
+        res = refresh_daily_cache_post_close(
+            watchlist_codes=watch_codes,
+            prefer_baostock_indices=prefer_baostock_indices,
+            repair_gaps_and_exdiv=True,
+            verbose=True,
+        )
+        with self._lock:
+            p = self.load_portfolio()
+            p["last_data_sync_meta"] = res
+            if res.get("is_up_to_date"):
+                p["last_data_sync_date"] = res["expected_date"]
+            if prefer_baostock_indices and res.get("indices_source", "").startswith("baostock") and res.get("is_up_to_date"):
+                p["last_index_settle_date"] = res["expected_date"]
+            self.save_portfolio(p)
+        return res
+
     def start_scheduler(self) -> None:
         if self._scheduler_thread and self._scheduler_thread.is_alive():
             return
 
         def _loop():
+            last_sync_attempt_ep = 0.0
             while not self._stop_event.wait(60):
                 try:
                     now = datetime.now()
@@ -776,10 +797,31 @@ class PaperTradingManagerHFV2:
                             if (time.time() - last_ep) >= 3600.0:
                                 self.run_scan(allow_trade=True, allow_new_entries=False, use_live_quotes=True)
                     elif _is_after_market_close(now):
+                        today_str = now.strftime("%Y-%m-%d")
+                        hm = now.hour * 60 + now.minute
                         p = self.load_portfolio()
-                        if p.get("last_report_date") != now.strftime("%Y-%m-%d"):
+
+                        # 1. Auto post-close daily cache update (000906 + 5 indices + CSI 800 + watchlist)
+                        # Wait until >= 15:08 so closing auction bars settle; retry at most every 30 min on holidays
+                        if hm >= (15 * 60 + 8) and p.get("last_data_sync_date") != today_str:
+                            if (time.time() - last_sync_attempt_ep) >= 1800.0:
+                                last_sync_attempt_ep = time.time()
+                                sync_res = self.sync_daily_post_close(prefer_baostock_indices=(hm >= 17 * 60 + 35))
+                                if sync_res.get("is_up_to_date"):
+                                    self.run_scan(allow_trade=False, allow_new_entries=False, use_live_quotes=False)
+                                p = self.load_portfolio()
+                        # 2. Optional settled BaoStock index pass after 17:35 (exact official settlement bars)
+                        elif hm >= (17 * 60 + 35) and p.get("last_index_settle_date") != today_str:
+                            if (time.time() - last_sync_attempt_ep) >= 1800.0:
+                                last_sync_attempt_ep = time.time()
+                                self.sync_daily_post_close(prefer_baostock_indices=True)
+                                self.run_scan(allow_trade=False, allow_new_entries=False, use_live_quotes=False)
+                                p = self.load_portfolio()
+
+                        # 3. Daily closing report (runs once per day; after 15:08 sync refreshes MA60/close if trading day)
+                        if hm >= (15 * 60 + 10) and p.get("last_report_date") != today_str:
                             self.generate_daily_report(send_wechat=True)
-                            p["last_report_date"] = now.strftime("%Y-%m-%d")
+                            p["last_report_date"] = today_str
                             self.save_portfolio(p)
                 except Exception as e:
                     print(f"[SchedulerHFV2] {e}", flush=True)
