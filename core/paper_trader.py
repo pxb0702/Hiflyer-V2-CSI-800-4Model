@@ -736,25 +736,169 @@ class PaperTradingManagerHFV2:
             "feature_names": FEATURE_NAMES_V2,
         }
 
+    def format_closing_table_markdown(self, s: Dict[str, Any], report_date: str) -> str:
+        sp = s.get("strategy_params") or {}
+        rg = s.get("latest_regime") or {}
+        sm = s.get("latest_scan_meta") or {}
+        sync_meta = s.get("last_data_sync_meta") or {}
+
+        init_cap = float(s.get("initial_capital", INITIAL_CAPITAL))
+        total_eq = float(s.get("total_equity", init_cap))
+        total_mv = float(s.get("stock_value", 0.0))
+        cash = float(s.get("cash", init_cap))
+        total_pnl = total_eq - init_cap
+        total_ret_pct = float(s.get("total_return_pct", 0.0))
+        exposure_pct = float(s.get("exposure_pct", 0.0))
+        realized_pnl = float(s.get("realized_pnl", 0.0))
+        total_fees = float(s.get("total_fees", 0.0))
+
+        model_mode = str(sm.get("model_mode") or sp.get("model_mode") or "ensemble")
+        ckpt_mode = str(sm.get("ckpt_mode") or sp.get("ckpt_mode") or "prod_latest")
+        models_used = sm.get("models_used") or []
+        backends = sm.get("backends") or {}
+        backend_names = sorted({str(b.get("backend", "")) for b in backends.values() if b.get("backend")})
+        backend_label = " / ".join(backend_names) if backend_names else str(sp.get("infer_device", "NPU"))
+        models_label = f" ({' + '.join(models_used)})" if models_used else ""
+
+        max_pos = int(sp.get("max_positions", 10))
+        bear_max = int(sp.get("bear_max_positions", 2))
+        cap_per_stock = float(sp.get("max_per_stock_cash", MAX_PER_STOCK_CASH))
+        ma60_on = bool(sp.get("regime_ma60_enabled", True))
+        ma20_on = bool(sp.get("regime_ma20_enabled", False))
+        is_bull_ma60 = bool(rg.get("is_bull_ma60", True))
+        is_bull_ma20 = bool(rg.get("is_bull_ma20", True))
+
+        eff_max_pos = max_pos
+        if ma60_on and not is_bull_ma60:
+            eff_max_pos = min(max_pos, bear_max)
+        elif ma20_on and not is_bull_ma20:
+            eff_max_pos = min(max_pos, bear_max)
+
+        if ma60_on:
+            c_close = rg.get("csi800_close")
+            c_ma60 = rg.get("csi800_ma60")
+            c_bias = float(rg.get("csi800_vs_ma60_pct", 0.0))
+            lvl = f"，收盘 {float(c_close):.2f} {'≥' if is_bull_ma60 else '<'} MA60 {float(c_ma60):.2f}" if (c_close is not None and c_ma60 is not None) else ""
+            rg_text = (
+                f"多头 (CSI800 MA60之上 {c_bias:+.2f}%{lvl} · 允许 {eff_max_pos} 仓)"
+                if is_bull_ma60
+                else f"防御 (跌破CSI800 MA60 {c_bias:+.2f}%{lvl} · 限仓 {eff_max_pos} 只)"
+            )
+        elif ma20_on:
+            ew_bias = float(rg.get("ew_vs_ma20_pct", 0.0))
+            rg_text = (
+                f"多头 (MA20之上 {ew_bias:+.2f}% · 允许 {eff_max_pos} 仓)"
+                if is_bull_ma20
+                else f"防御 (跌破MA20 {ew_bias:+.2f}% · 限仓 {eff_max_pos} 只)"
+            )
+        else:
+            rg_text = f"关闭择时 (全天候允许 {max_pos} 仓)"
+
+        turn_yi = rg.get("mkt_turnover_yi")
+        turn_str = f" | 市场成交额 **¥{float(turn_yi):,.1f}亿**" if turn_yi is not None else ""
+        idx_date = str(sync_meta.get("csi800_latest_date") or "")
+        sync_note = ""
+        if idx_date and idx_date < report_date:
+            sync_note = f"  \n  *注：`000906` 指数日线截至 `{idx_date}`，待 `17:35+` BaoStock 自动复核补齐*"
+
+        lines = [
+            f"### 🧠 幻方纯数据V2·CSI800 模拟盘闭市汇报（{report_date}）",
+            "",
+            f"- **模型权重**: `{model_mode} / {ckpt_mode}`{models_label} · `{backend_label}`",
+            f"- **全池扫描**: **{int(sm.get('n_scanned', 0))}** 只 | **推理耗时**: `{float(sm.get('total_infer_ms', 0.0)):.2f} ms` | **规则**: 常态 {max_pos} 仓 / 单股上限 ¥{cap_per_stock:,.0f}",
+            f"- **大盘均线择时**: {rg_text}{turn_str}{sync_note}",
+            f"- **初始总资金**: ¥{init_cap:,.2f} → **当前总资产**: **¥{total_eq:,.2f}**（持仓 ¥{total_mv:,.2f} / {exposure_pct:.1f}% | 现金 ¥{cash:,.2f}）",
+            f"- **组合总盈亏**: **{'+' if total_pnl >= 0 else '-'}¥{abs(total_pnl):,.2f} ({total_ret_pct:+.2f}%)** | 已实现 {'+' if realized_pnl >= 0 else '-'}¥{abs(realized_pnl):,.2f} | 累计费用 ¥{total_fees:,.2f}",
+            "",
+        ]
+
+        pos_list = sorted(
+            s.get("positions_list") or [],
+            key=lambda x: (-float(x.get("market_value", 0.0)), str(x.get("code", ""))),
+        )
+        if pos_list:
+            lines += [
+                f"#### 📌 当前持仓明细（{len(pos_list)}/{eff_max_pos} 仓）",
+                "| 代码 | 名称 | 持股(可卖) | 成本价 | 现价 | 市值(¥) | 浮盈亏 | 全池排名 |",
+                "| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+            ]
+            for r in pos_list:
+                lines.append(
+                    f"| {r['code']} | {r.get('name', r['code'])} | {int(r.get('shares', 0))}({int(r.get('available_shares', 0))}) | "
+                    f"¥{float(r.get('entry_price', 0.0)):.2f} | ¥{float(r.get('last_price', 0.0)):.2f} | ¥{float(r.get('market_value', 0.0)):,.0f} | "
+                    f"{float(r.get('unrealized_pnl', 0.0)):+,.0f} ({float(r.get('unrealized_pct', 0.0)):+.2f}%) | #{r.get('last_rank', '-')} |"
+                )
+        else:
+            lines.append("- **当前持仓**: 全空仓观望（现金 100%）")
+
+        today_trades = [t for t in (s.get("trades") or []) if str(t.get("date", "")) == report_date]
+        if today_trades:
+            lines += [
+                "",
+                f"#### 🧾 今日调仓执行（{len(today_trades)} 笔）",
+                "| 方向 | 代码 | 名称 | 股数 | 成交价 | 费用 | 原因 |",
+                "| :---: | :---: | :---: | :---: | :---: | :---: | :--- |",
+            ]
+            for t in today_trades:
+                act = str(t.get("action", ""))
+                lines.append(
+                    f"| {act} | {t.get('code', '')} | {t.get('name', '')} | {int(t.get('shares', 0))} | "
+                    f"¥{float(t.get('price', 0.0)):.2f} | ¥{float(t.get('fees', 0.0)):.2f} | {t.get('reason', '')} |"
+                )
+
+        top5 = (s.get("latest_rankings") or [])[:5]
+        if top5:
+            lines += [
+                "",
+                "#### 🏆 今日全池模型 Top 5 强股",
+                "| 排名 | 代码 | 名称 | 收盘价 | 涨跌幅 | 预期Alpha | 跑赢概率 |",
+                "| :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+            ]
+            for r in top5:
+                mark = " ★" if r.get("is_watchlist") else ""
+                lines.append(
+                    f"| #{r.get('rank', '-')} | {r.get('code', '')} | {r.get('name', '')}{mark} | "
+                    f"¥{float(r.get('close', 0.0)):.2f} | {float(r.get('pct_change', 0.0)):+.2f}% | "
+                    f"{float(r.get('pred_alpha', 0.0)):+.4f} | {float(r.get('pred_prob', 0.0)):.4f} |"
+                )
+
+        top_sec = rg.get("top_sectors") or []
+        bot_sec = rg.get("bottom_sectors") or []
+        style_diff = rg.get("csi500_minus_csi300_5d_pct")
+        if top_sec or bot_sec or style_diff is not None:
+            lines += ["", "#### 🧭 市场风格与板块强弱（5日）"]
+            if style_diff is not None:
+                lines.append(f"- **大小盘风格 (CSI500 − CSI300)**: `{float(style_diff):+.2f}%`")
+            if top_sec:
+                s_top = "、".join(f"{x['name']} ({float(x['ret_5d_pct']):+.2f}%)" for x in top_sec[:3])
+                lines.append(f"- **领涨前 3**: {s_top}")
+            if bot_sec:
+                bot_sorted = sorted(bot_sec, key=lambda x: float(x.get("ret_5d_pct", 0.0)))[:3]
+                s_bot = "、".join(f"{x['name']} ({float(x['ret_5d_pct']):+.2f}%)" for x in bot_sorted)
+                lines.append(f"- **领跌后 3**: {s_bot}")
+
+        weights = sm.get("ensemble_weights") or {}
+        if backends:
+            parts = []
+            for m_name, b_info in backends.items():
+                w_str = f" (权重 {float(weights[m_name]):.3f})" if m_name in weights else ""
+                parts.append(f"`{m_name}` {float(b_info.get('latency_ms', 0.0)):.1f}ms{w_str}")
+            lines += [
+                "",
+                f"- **分模型推理**: {' · '.join(parts)}",
+            ]
+
+        return "\n".join(lines)
+
     def generate_daily_report(self, send_wechat: bool = True) -> Dict[str, Any]:
         s = self.get_status()
         dt = s.get("latest_scan_meta", {}).get("active_date") or datetime.now().strftime("%Y-%m-%d")
-        top5 = s.get("latest_rankings", [])[:5]
-        md = [
-            f"### {PROJECT_TITLE} 收盘日报 ({dt})",
-            f"- **总权益**：¥{s['total_equity']:,.2f}（{s['total_return_pct']:+.2f}%） | 仓位 **{s['exposure_pct']:.1f}%**",
-            f"- **推理加速**：{s.get('latest_scan_meta', {}).get('total_infer_ms', 0)} ms | 扫描 **{s.get('latest_scan_meta', {}).get('n_scanned', 0)}** 只",
-            "",
-            "| 排名 | 代码 | 名称 | 行业 | Alpha | 胜率 |",
-            "|---|---|---|---|---|---|",
-        ]
-        for r in top5:
-            md.append(f"| #{r['rank']} | {r['code']} | {r['name']} | {r['industry']} | {r['pred_alpha']:+.3f} | {r['pred_prob']*100:.1f}% |")
-        report_md = "\n".join(md)
+        report_md = self.format_closing_table_markdown(s, dt)
         os.makedirs(DATA_DIR, exist_ok=True)
         with open(LATEST_REPORT_MD, "w", encoding="utf-8") as f:
-            f.write(report_md)
-        wc = send_wechat_message(f"收盘日报 {dt}", report_md, event_type="REPORT") if send_wechat else {"sent": False}
+            f.write(report_md + "\n")
+        title = f"📊 闭市 {dt}：总资产 ¥{float(s['total_equity']):,.0f} ({float(s['total_return_pct']):+.2f}%)"
+        wc = send_wechat_message(title, report_md, event_type="REPORT") if send_wechat else {"sent": False}
         return {"report_md": report_md, "wechat": wc}
 
     def sync_daily_post_close(self, prefer_baostock_indices: bool = False) -> Dict[str, Any]:
