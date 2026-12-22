@@ -8,6 +8,7 @@ Live Shared-Capital Portfolio Paper Trading Engine for High-Flyer Pure-Data V2 (
   (`gru_attn`, `tcn`, `patch_transformer`, `alphanet`).
 """
 
+import bisect
 import ctypes
 from datetime import datetime, timedelta
 import json
@@ -83,6 +84,7 @@ class PaperTradingManagerHFV2:
         self._scheduler_thread: Optional[threading.Thread] = None
         self._ov_cache: Dict[str, OpenVINOScorer] = {}
         self._pt_cache: Dict[str, Tuple[torch.nn.Module, torch.device]] = {}
+        self._trading_dates: List[str] = []
 
     def default_strategy_params(self) -> Dict[str, Any]:
         return {
@@ -103,6 +105,9 @@ class PaperTradingManagerHFV2:
             "min_holding_days": 5,           # Aligned with 5-day forward target horizon (A1)
             "max_holding_days": 15,          # Calmer capital recycling (A1)
             "stop_loss_pct": 0.08,
+            "sl_cooldown_days": 5,           # Always-on trading-day cooldown after hard stop-loss
+            "bear_no_knife_enabled": True,   # Block falling-knife buys only when in bear defense (CSI800 < MA60)
+            "bear_no_knife_pct": -5.0,       # Skip entry when daily pct_change <= -5.0% in bear defense
             "take_profit_pct": 0.18,
             "trailing_activate_pct": 0.08,
             "trailing_drawdown_pct": 0.05,
@@ -122,6 +127,7 @@ class PaperTradingManagerHFV2:
             "latest_regime": {},
             "latest_scan_meta": {},
             "trades": [],
+            "sl_cooldown": {},
             "equity_history": [{"date": datetime.now().strftime("%Y-%m-%d"), "total_equity": INITIAL_CAPITAL, "cash": INITIAL_CAPITAL}],
             "last_scan_time": "",
             "last_hourly_check": "",
@@ -141,6 +147,7 @@ class PaperTradingManagerHFV2:
                         sp = self.default_strategy_params()
                         sp.update(p.get("strategy_params") or {})
                         p["strategy_params"] = sp
+                        p.setdefault("sl_cooldown", {})
                         return p
                 except Exception:
                     pass
@@ -461,6 +468,12 @@ class PaperTradingManagerHFV2:
             r["top_pct"] = round(rank_i / n_total * 100.0, 2)
 
         regime = self._compute_regime(panel, index_panel, market_regime_df, industry_map, active_date)
+        i8_df = index_panel.get("000906")
+        if i8_df is not None and not i8_df.empty:
+            tds = sorted(set(pd.to_datetime(i8_df["date"]).dt.strftime("%Y-%m-%d").tolist()))
+            if active_date and (not tds or tds[-1] < active_date):
+                tds.append(active_date)
+            self._trading_dates = tds
         scan_meta = {
             "active_date": active_date,
             "n_scanned": n_total,
@@ -480,6 +493,26 @@ class PaperTradingManagerHFV2:
     @staticmethod
     def _calc_sell_fees(gross: float, cfg: HighFlyerV2Config) -> float:
         return max(gross * cfg.commission_rate, cfg.min_commission) + gross * (cfg.transfer_fee_rate + cfg.stamp_duty_rate)
+
+    @staticmethod
+    def _trading_days_since(from_date: str, to_date: str, trading_dates: List[str]) -> int:
+        if not from_date or not to_date or to_date <= from_date:
+            return 0
+        if trading_dates:
+            return max(0, bisect.bisect_right(trading_dates, to_date) - bisect.bisect_right(trading_dates, from_date))
+        return max(0, int((pd.to_datetime(to_date) - pd.to_datetime(from_date)).days * 5 / 7))
+
+    @staticmethod
+    def _effective_sl_cooldown(portfolio: Dict[str, Any]) -> Dict[str, str]:
+        """Merge persisted sl_cooldown map with historical hard stop-loss sells in trades."""
+        eff: Dict[str, str] = {str(k): str(v) for k, v in (portfolio.get("sl_cooldown") or {}).items() if v}
+        for t in (portfolio.get("trades") or []):
+            if str(t.get("action", "")).upper() == "SELL" and "硬止损" in str(t.get("reason", "")):
+                c = str(t.get("code", ""))
+                dt = str(t.get("date", ""))[:10]
+                if c and dt and (c not in eff or dt > eff[c]):
+                    eff[c] = dt
+        return eff
 
     def run_scan(self, allow_trade: bool = False, allow_new_entries: bool = False, use_live_quotes: bool = True) -> Dict[str, Any]:
         with self._lock:
@@ -555,6 +588,8 @@ class PaperTradingManagerHFV2:
                         }
                         p["trades"].insert(0, trade)
                         executed.append(trade)
+                        if reason.startswith("硬止损"):
+                            p.setdefault("sl_cooldown", {})[code] = active_date
                         del p["positions"][code]
 
                 # 2. Compute target regime position cap (MA60 primary, optional MA20) & force-trim in <MA60 bear
@@ -601,6 +636,12 @@ class PaperTradingManagerHFV2:
 
                     slots = max(0, max_pos - len(p["positions"]))
                     cap_per_stock = float(sp.get("max_per_stock_cash", MAX_PER_STOCK_CASH))
+                    sl_cd_days = max(0, int(sp.get("sl_cooldown_days", 5)))
+                    sl_cd_map = self._effective_sl_cooldown(p)
+                    no_knife_active = bool(in_bear_defense and sp.get("bear_no_knife_enabled", True))
+                    no_knife_pct = float(sp.get("bear_no_knife_pct", -5.0))
+                    blocked_cd_codes: List[str] = []
+                    blocked_nk_codes: List[str] = []
 
                     for rinfo in rankings:
                         if slots <= 0:
@@ -611,6 +652,14 @@ class PaperTradingManagerHFV2:
                         if (rinfo["top_pct"] / 100.0) > float(sp["entry_top_pct"]):
                             break
                         if rinfo["pred_alpha"] < float(sp["min_entry_alpha"]) or rinfo["pred_prob"] < float(sp["min_entry_prob"]):
+                            continue
+                        if sl_cd_days > 0 and code in sl_cd_map:
+                            td_gap = self._trading_days_since(sl_cd_map[code], active_date, self._trading_dates)
+                            if td_gap < sl_cd_days:
+                                blocked_cd_codes.append(f"{code}({td_gap}/{sl_cd_days}d)")
+                                continue
+                        if no_knife_active and float(rinfo.get("pct_change", 0.0)) <= no_knife_pct:
+                            blocked_nk_codes.append(f"{code}({float(rinfo.get('pct_change', 0.0)):+.2f}%)")
                             continue
                         exec_px = rinfo["close"] * (1.0 + cfg.slippage_pct)
                         # Equal-slot sizing across remaining empty slots, strictly capped at max_per_stock_cash (¥100k)
@@ -643,6 +692,12 @@ class PaperTradingManagerHFV2:
                         slots -= 1
 
                     p["last_rebalance_date"] = active_date
+                    p["last_guard_skips"] = {
+                        "date": active_date,
+                        "cooldown_skipped": blocked_cd_codes,
+                        "bear_no_knife_skipped": blocked_nk_codes,
+                        "bear_no_knife_active": no_knife_active,
+                    }
 
             p["latest_rankings"] = rankings[:150]  # store Top 150 + watchlist
             watch_extra = [r for r in rankings[150:] if r.get("is_watchlist")]
@@ -801,11 +856,14 @@ class PaperTradingManagerHFV2:
         if idx_date and idx_date < report_date:
             sync_note = f"  \n  *注：`000906` 指数日线截至 `{idx_date}`，待 `17:35+` BaoStock 自动复核补齐*"
 
+        sl_cd_cfg = int(sp.get("sl_cooldown_days", 5))
+        nk_on = bool(sp.get("bear_no_knife_enabled", True))
+        nk_pct = float(sp.get("bear_no_knife_pct", -5.0))
         lines = [
             f"### 🧠 幻方纯数据V2·CSI800 模拟盘闭市汇报（{report_date}）",
             "",
             f"- **模型权重**: `{model_mode} / {ckpt_mode}`{models_label} · `{backend_label}`",
-            f"- **全池扫描**: **{int(sm.get('n_scanned', 0))}** 只 | **推理耗时**: `{float(sm.get('total_infer_ms', 0.0)):.2f} ms` | **规则**: 常态 {max_pos} 仓 / 单股上限 ¥{cap_per_stock:,.0f}",
+            f"- **全池扫描**: **{int(sm.get('n_scanned', 0))}** 只 | **推理耗时**: `{float(sm.get('total_infer_ms', 0.0)):.2f} ms` | **规则**: 常态 {max_pos} 仓 / 单股上限 ¥{cap_per_stock:,.0f} | 止损冷却 `{sl_cd_cfg}d` · 熊市防飞刀 `{'≤'+str(nk_pct)+'%' if nk_on else '关'}`",
             f"- **大盘均线择时**: {rg_text}{turn_str}{sync_note}",
             f"- **初始总资金**: ¥{init_cap:,.2f} → **当前总资产**: **¥{total_eq:,.2f}**（持仓 ¥{total_mv:,.2f} / {exposure_pct:.1f}% | 现金 ¥{cash:,.2f}）",
             f"- **组合总盈亏**: **{'+' if total_pnl >= 0 else '-'}¥{abs(total_pnl):,.2f} ({total_ret_pct:+.2f}%)** | 已实现 {'+' if realized_pnl >= 0 else '-'}¥{abs(realized_pnl):,.2f} | 累计费用 ¥{total_fees:,.2f}",
