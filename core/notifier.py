@@ -11,6 +11,8 @@ from typing import Any, Dict, List
 import urllib.parse
 import urllib.request
 
+from core.wechat_desktop import format_markdown_for_wechat_text, send_desktop_wechat_message
+
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PARENT_DIR = os.path.dirname(BASE_DIR)
 DATA_DIR = os.path.join(BASE_DIR, "data")
@@ -30,6 +32,7 @@ DEFAULT_WECHAT_CONFIG = {
     "pushplus_token": "",
     "wecom_webhook": "",
     "enabled": True,
+    "desktop_recipients": [],
 }
 
 
@@ -83,7 +86,7 @@ def load_wechat_config() -> Dict[str, Any]:
 
 def save_wechat_config(updates: Dict[str, Any]) -> Dict[str, Any]:
     cfg = load_wechat_config()
-    for k in ("provider", "serverchan_key", "pushplus_token", "wecom_webhook", "enabled"):
+    for k in ("provider", "serverchan_key", "pushplus_token", "wecom_webhook", "enabled", "desktop_recipients"):
         if k in updates:
             val = updates[k]
             cfg[k] = val.strip() if isinstance(val, str) else val
@@ -199,4 +202,36 @@ def send_wechat_message(title: str, content_md: str, event_type: str = "INFO") -
         result["detail"] = f"Send failed: {e}"
 
     _append_log(result)
+
+    # Optional local Windows WeChat desktop forwarding (e.g., trade alerts & closing reports)
+    desktop_results = []
+    ev_upper = str(event_type or "INFO").upper()
+    plain_text = ""
+    for rec in (cfg.get("desktop_recipients") or []):
+        if not isinstance(rec, dict) or not rec.get("enabled", True):
+            continue
+        r_name = str(rec.get("name") or "").strip()
+        if not r_name:
+            continue
+        allowed = [str(x).upper() for x in (rec.get("events") or ["TRADE", "REPORT"])]
+        if ev_upper not in allowed:
+            continue
+        if not plain_text:
+            plain_text = format_markdown_for_wechat_text(full_title, content_md)
+        d_res = send_desktop_wechat_message(r_name, plain_text)
+        d_entry = {
+            "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "event_type": event_type,
+            "title": f"{full_title} -> {r_name}",
+            "content_preview": plain_text[:240],
+            "provider": "wechat_desktop",
+            "recipient": r_name,
+            "sent": bool(d_res.get("sent")),
+            "detail": str(d_res.get("detail", "")),
+        }
+        _append_log(d_entry)
+        desktop_results.append(d_entry)
+    if desktop_results:
+        result["desktop_results"] = desktop_results
+
     return result
