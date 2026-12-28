@@ -25,6 +25,7 @@ from config import HighFlyerV2Config, MODEL_ARCHS, PROJECT_TITLE, SERVER_PORT
 from core.data_feed import (
     DATA_DIR,
     DATASET_STATS_FILE,
+    INDEX_DIR,
     UNIVERSE_META_FILE,
     load_active_scan_panel,
     refresh_daily_cache_post_close,
@@ -38,7 +39,12 @@ from core.features import (
     compute_panel_sector_relative_returns,
     compute_stock_features_v2,
 )
-from core.live_feed import fetch_batch_live_quotes, get_daily_limit_pct, merge_live_quote_into_df
+from core.live_feed import (
+    fetch_batch_index_quotes,
+    fetch_batch_live_quotes,
+    get_daily_limit_pct,
+    merge_live_quote_into_df,
+)
 from core.models import build_model
 from core.notifier import send_wechat_message
 from core.openvino_engine import OpenVINOScorer, OV_DIR, list_exported_ir_models
@@ -791,6 +797,86 @@ class PaperTradingManagerHFV2:
             "feature_names": FEATURE_NAMES_V2,
         }
 
+    def _compute_benchmark_comparison(
+        self,
+        start_dt: str,
+        report_date: str,
+        total_ret_pct: float,
+    ) -> List[Dict[str, Any]]:
+        """Compare cumulative strategy return against CSI800/CSI300/CSI500 from start_dt close to report_date."""
+        if not start_dt:
+            return []
+        specs = [
+            ("000906", "中证800", "sh000906"),
+            ("000300", "沪深300", "sh000300"),
+            ("000905", "中证500", "sh000905"),
+        ]
+        cached: Dict[str, pd.DataFrame] = {}
+        need_live: List[str] = []
+        for code, _, sym in specs:
+            pq = os.path.join(INDEX_DIR, f"{code}.parquet")
+            if not os.path.exists(pq):
+                continue
+            try:
+                df = pd.read_parquet(pq)
+                if df is None or df.empty:
+                    continue
+                df = df.copy()
+                df["ds"] = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
+                df = df.drop_duplicates("ds").sort_values("ds")
+                cached[code] = df
+                if not (df["ds"] == report_date).any():
+                    need_live.append(sym)
+            except Exception:
+                continue
+        live_quotes = fetch_batch_index_quotes(need_live) if need_live else {}
+        rows: List[Dict[str, Any]] = []
+        for code, label, _ in specs:
+            df = cached.get(code)
+            if df is None or df.empty:
+                continue
+            start_sub = df[df["ds"] <= start_dt]
+            if start_sub.empty:
+                continue
+            start_row = start_sub.iloc[-1]
+            start_actual_dt = str(start_row["ds"])
+            start_close = float(start_row["close"])
+            if start_close <= 0:
+                continue
+            end_sub = df[df["ds"] == report_date]
+            src = "baostock"
+            if not end_sub.empty:
+                end_dt = report_date
+                end_close = float(end_sub.iloc[-1]["close"])
+            else:
+                q = live_quotes.get(code)
+                last_pq_dt = str(df.iloc[-1]["ds"])
+                if q and float(q.get("close", 0.0)) > 0 and last_pq_dt < str(q.get("date", "")) <= report_date:
+                    end_dt = str(q["date"])
+                    end_close = float(q["close"])
+                    src = "live"
+                else:
+                    le_sub = df[df["ds"] <= report_date]
+                    if le_sub.empty:
+                        continue
+                    end_dt = str(le_sub.iloc[-1]["ds"])
+                    end_close = float(le_sub.iloc[-1]["close"])
+                    src = "cache"
+            idx_ret_pct = (end_close / start_close - 1.0) * 100.0
+            excess_pct = total_ret_pct - idx_ret_pct
+            rows.append({
+                "code": code,
+                "name": label,
+                "start_date": start_actual_dt,
+                "start_close": start_close,
+                "end_date": end_dt,
+                "end_close": end_close,
+                "index_ret_pct": idx_ret_pct,
+                "excess_pct": excess_pct,
+                "src": src,
+            })
+        return rows
+
     def format_closing_table_markdown(self, s: Dict[str, Any], report_date: str) -> str:
         sp = s.get("strategy_params") or {}
         rg = s.get("latest_regime") or {}
@@ -859,9 +945,34 @@ class PaperTradingManagerHFV2:
         sl_cd_cfg = int(sp.get("sl_cooldown_days", 5))
         nk_on = bool(sp.get("bear_no_knife_enabled", True))
         nk_pct = float(sp.get("bear_no_knife_pct", -5.0))
+        trade_dates = sorted({str(t.get("date", ""))[:10] for t in (s.get("trades") or []) if t.get("date")})
+        start_dt_str = trade_dates[0] if trade_dates else str(s.get("created_at") or "")[:10]
+        run_line = ""
+        if start_dt_str:
+            eq_dates = sorted({
+                str(x.get("date", ""))[:10]
+                for x in (s.get("equity_history") or [])
+                if start_dt_str <= str(x.get("date", ""))[:10] <= report_date
+            })
+            if self._trading_dates:
+                tds_eff = self._trading_dates if self._trading_dates[-1] >= report_date else (self._trading_dates + [report_date])
+                run_td = self._trading_days_since(start_dt_str, report_date, tds_eff) + (1 if report_date >= start_dt_str else 0)
+                run_td = max(run_td, len(eq_dates))
+            else:
+                run_td = len(eq_dates) or (1 if report_date >= start_dt_str else 0)
+            try:
+                run_cd = max(0, (pd.to_datetime(report_date) - pd.to_datetime(start_dt_str)).days)
+                run_cd_str = f" · 自然日 {run_cd} 天"
+            except Exception:
+                run_cd_str = ""
+            reset_dt = str(s.get("created_at") or "")[:10]
+            reset_note = f" | 重置于 `{reset_dt}`" if (trade_dates and reset_dt and reset_dt < start_dt_str) else ""
+            lbl_start = "交易起始" if trade_dates else "账户重置"
+            run_line = f"- **{lbl_start}**: `{start_dt_str}`（第 **{run_td}** 个交易日{run_cd_str}{reset_note}）"
         lines = [
             f"### 🧠 幻方纯数据V2·CSI800 模拟盘闭市汇报（{report_date}）",
             "",
+            *([run_line] if run_line else []),
             f"- **模型权重**: `{model_mode} / {ckpt_mode}`{models_label} · `{backend_label}`",
             f"- **全池扫描**: **{int(sm.get('n_scanned', 0))}** 只 | **推理耗时**: `{float(sm.get('total_infer_ms', 0.0)):.2f} ms` | **规则**: 常态 {max_pos} 仓 / 单股上限 ¥{cap_per_stock:,.0f} | 止损冷却 `{sl_cd_cfg}d` · 熊市防飞刀 `{'≤'+str(nk_pct)+'%' if nk_on else '关'}`",
             f"- **大盘均线择时**: {rg_text}{turn_str}{sync_note}",
@@ -869,6 +980,32 @@ class PaperTradingManagerHFV2:
             f"- **组合总盈亏**: **{'+' if total_pnl >= 0 else '-'}¥{abs(total_pnl):,.2f} ({total_ret_pct:+.2f}%)** | 已实现 {'+' if realized_pnl >= 0 else '-'}¥{abs(realized_pnl):,.2f} | 累计费用 ¥{total_fees:,.2f}",
             "",
         ]
+
+        bench_rows = self._compute_benchmark_comparison(start_dt_str, report_date, total_ret_pct)
+        if bench_rows:
+            b_start = bench_rows[0]["start_date"]
+            b_end = bench_rows[0]["end_date"]
+            src_tags = {r["src"] for r in bench_rows}
+            src_note = ""
+            if "live" in src_tags:
+                src_note = "  \n*注：最新点位来自实时收盘报价（待 `17:35+` BaoStock 复核）*"
+            elif b_end < report_date:
+                src_note = f"  \n*注：指数日线暂截至 `{b_end}`（待 `17:35+` BaoStock 补齐）*"
+            lines += [
+                f"#### 📈 大盘基准对比（`{b_start}` → `{b_end}`，策略 **{total_ret_pct:+.2f}%**）",
+                "| 指数 | 起始点位 | 最新点位 | 指数涨跌 | 策略超额 |",
+                "| :---: | :---: | :---: | :---: | :---: |",
+            ]
+            for br in bench_rows:
+                ex_v = float(br["excess_pct"])
+                verdict = "跑赢" if ex_v > 0.005 else ("跑输" if ex_v < -0.005 else "持平")
+                lines.append(
+                    f"| {br['name']} | {br['start_close']:.2f} | {br['end_close']:.2f} | "
+                    f"{br['index_ret_pct']:+.2f}% | {ex_v:+.2f}% ({verdict}) |"
+                )
+            if src_note:
+                lines.append(src_note)
+            lines.append("")
 
         pos_list = sorted(
             s.get("positions_list") or [],
