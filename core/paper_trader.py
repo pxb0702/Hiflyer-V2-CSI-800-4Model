@@ -54,6 +54,7 @@ PORTFOLIO_FILE = os.path.join(DATA_DIR, "paper_portfolio.json")
 LATEST_REPORT_MD = os.path.join(DATA_DIR, "daily_closing_report_latest.md")
 COMPARISON_FILE = os.path.join(DATA_DIR, "model_comparison.json")
 HW_BENCH_FILE = os.path.join(DATA_DIR, "hardware_benchmark.json")
+TRADE_CALENDAR_FILE = os.path.join(DATA_DIR, "cache", "trade_calendar.json")
 CKPT_DIR = os.path.join(DATA_DIR, "checkpoints")
 
 INITIAL_CAPITAL = 1_000_000.0
@@ -91,6 +92,9 @@ class PaperTradingManagerHFV2:
         self._ov_cache: Dict[str, OpenVINOScorer] = {}
         self._pt_cache: Dict[str, Tuple[torch.nn.Module, torch.device]] = {}
         self._trading_dates: List[str] = []
+        self._trade_cal_range: Tuple[str, str] = ("", "")
+        self._trade_cal_set: set = set()
+        self._trade_cal_last_fetch_ep: float = 0.0
 
     def default_strategy_params(self) -> Dict[str, Any]:
         return {
@@ -1115,6 +1119,84 @@ class PaperTradingManagerHFV2:
             self.save_portfolio(p)
         return res
 
+    def _load_or_refresh_trade_calendar(self, target_date: str) -> None:
+        """Cache official A-share trading calendar from BaoStock under data/cache/trade_calendar.json."""
+        if self._trade_cal_range[0] <= target_date <= self._trade_cal_range[1] and self._trade_cal_set:
+            return
+        if not self._trade_cal_set and os.path.exists(TRADE_CALENDAR_FILE):
+            try:
+                with open(TRADE_CALENDAR_FILE, "r", encoding="utf-8") as f:
+                    obj = json.load(f)
+                s_dt = str(obj.get("start_date") or "")
+                e_dt = str(obj.get("end_date") or "")
+                days = {str(d) for d in (obj.get("trading_days") or [])}
+                if s_dt and e_dt and days:
+                    self._trade_cal_range = (s_dt, e_dt)
+                    self._trade_cal_set = days
+                    if s_dt <= target_date <= e_dt:
+                        return
+            except Exception:
+                pass
+        if (time.time() - self._trade_cal_last_fetch_ep) < 1800.0:
+            return
+        try:
+            import baostock as bs
+            yr = int(target_date[:4])
+            s_dt = f"{min(yr, datetime.now().year) - 1}-01-01"
+            e_dt = f"{max(yr, datetime.now().year) + 1}-12-31"
+            lg = bs.login()
+            if lg.error_code != "0":
+                self._trade_cal_last_fetch_ep = time.time()
+                return
+            try:
+                rs = bs.query_trade_dates(start_date=s_dt, end_date=e_dt)
+                t_days = []
+                all_seen = []
+                while rs.error_code == "0" and rs.next():
+                    row = rs.get_row_data()
+                    if len(row) >= 2:
+                        all_seen.append(str(row[0]))
+                        if row[1] == "1":
+                            t_days.append(str(row[0]))
+            finally:
+                try:
+                    bs.logout()
+                except Exception:
+                    pass
+            if t_days and all_seen:
+                actual_s = min(all_seen)
+                actual_e = max(all_seen)
+                self._trade_cal_range = (actual_s, actual_e)
+                self._trade_cal_set = set(t_days)
+                self._trade_cal_last_fetch_ep = 0.0
+                os.makedirs(os.path.dirname(TRADE_CALENDAR_FILE), exist_ok=True)
+                with open(TRADE_CALENDAR_FILE, "w", encoding="utf-8") as f:
+                    json.dump(
+                        {
+                            "start_date": actual_s,
+                            "end_date": actual_e,
+                            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            "trading_days": sorted(t_days),
+                        },
+                        f,
+                        ensure_ascii=False,
+                    )
+            else:
+                self._trade_cal_last_fetch_ep = time.time()
+        except Exception as e:
+            self._trade_cal_last_fetch_ep = time.time()
+            print(f"[TradeCalHFV2] refresh failed: {e}", flush=True)
+
+    def is_a_share_trading_day(self, now: Optional[datetime] = None) -> bool:
+        now = now or datetime.now()
+        if now.weekday() >= 5:
+            return False
+        ds = now.strftime("%Y-%m-%d")
+        self._load_or_refresh_trade_calendar(ds)
+        if self._trade_cal_range[0] <= ds <= self._trade_cal_range[1] and self._trade_cal_set:
+            return ds in self._trade_cal_set
+        return True
+
     def start_scheduler(self) -> None:
         if self._scheduler_thread and self._scheduler_thread.is_alive():
             return
@@ -1124,6 +1206,8 @@ class PaperTradingManagerHFV2:
             while not self._stop_event.wait(60):
                 try:
                     now = datetime.now()
+                    if not self.is_a_share_trading_day(now):
+                        continue
                     if _is_rebalance_window(now):
                         p = self.load_portfolio()
                         if p.get("last_rebalance_date") != now.strftime("%Y-%m-%d"):
@@ -1157,8 +1241,9 @@ class PaperTradingManagerHFV2:
                                 self.run_scan(allow_trade=False, allow_new_entries=False, use_live_quotes=False)
                                 p = self.load_portfolio()
 
-                        # 3. Daily closing report (runs once per day; after 15:08 sync refreshes MA60/close if trading day)
-                        if hm >= (15 * 60 + 10) and p.get("last_report_date") != today_str:
+                        # 3. Daily closing report (runs once per actual trading day; guard against stale active_date)
+                        active_dt = str((p.get("latest_scan_meta") or {}).get("active_date") or "")
+                        if hm >= (15 * 60 + 10) and p.get("last_report_date") != today_str and active_dt == today_str:
                             self.generate_daily_report(send_wechat=True)
                             p["last_report_date"] = today_str
                             self.save_portfolio(p)
